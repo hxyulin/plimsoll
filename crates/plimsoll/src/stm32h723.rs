@@ -9,6 +9,7 @@ mod nvic;
 mod systick;
 mod tim2;
 mod usart;
+mod usart_rx;
 
 pub use dma::Dma1Stream0;
 pub use fdcan::{CanLevel, FdcanRecovery};
@@ -19,6 +20,7 @@ pub use nvic::{Exception, Nvic};
 pub use systick::SysTick;
 pub use tim2::Tim2;
 pub use usart::UsartTx;
+pub use usart_rx::RxEvent;
 
 /// Diagnostic for a register transaction outside a device's supported subset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

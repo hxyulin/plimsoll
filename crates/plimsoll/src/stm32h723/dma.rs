@@ -13,6 +13,7 @@ const FCR: u32 = 0x4002_0024;
 const MUX: u32 = 0x4002_0800;
 const USART3_RDR: u32 = 0x4000_4824;
 const USART3_RX: u32 = 45;
+const EGE: u32 = 1 << 9;
 
 const EN: u32 = 1;
 const TEIE: u32 = 1 << 2;
@@ -110,7 +111,7 @@ impl Dma1Stream0 {
             let mut bytes = self.mux.to_le_bytes();
             bytes[lane..lane + src.len()].copy_from_slice(src);
             let value = u32::from_le_bytes(bytes);
-            if !matches!(value, 0 | USART3_RX) {
+            if !matches!(value & !EGE, 0 | USART3_RX) {
                 return Err(RegisterError::Configuration);
             }
             self.mux = value;
@@ -150,7 +151,7 @@ impl Dma1Stream0 {
         Ok(())
     }
 
-    fn configure(&mut self, value: u32) -> Result<(), RegisterError> {
+    fn configure(&mut self, mut value: u32) -> Result<(), RegisterError> {
         // Direct mode, single beats, fixed peripheral, DMA flow control.
         const CONFIG: u32 = CIRC | MINC | PL | TRBUFF;
         const INTERRUPTS: u32 = (1 << 1) | TEIE | HTIE | TCIE;
@@ -158,7 +159,11 @@ impl Dma1Stream0 {
             return Err(RegisterError::Configuration);
         }
         if self.control & EN != 0 {
-            if (self.control ^ value) & CONFIG != 0 {
+            // PL and MINC are write-protected while EN is high (§15.5.5),
+            // including a whole-register write requesting a stop.
+            const PROTECTED: u32 = PL | MINC;
+            value = (value & !PROTECTED) | (self.control & PROTECTED);
+            if (self.control ^ value) & CIRC != 0 || (value & EN != 0 && value & TRBUFF == 0) {
                 return Err(RegisterError::State);
             }
             if value & EN == 0 {
@@ -197,7 +202,7 @@ impl Dma1Stream0 {
     /// The callback performs one write at the absolute byte address and returns true
     /// on success. Return false for a bus error without modifying memory.
     pub fn usart3_rx(&mut self, byte: u8, write: impl FnOnce(u32, u8) -> bool) -> bool {
-        if self.control & EN == 0 || self.mux != USART3_RX || self.remaining == 0 {
+        if self.control & EN == 0 || self.mux & !EGE != USART3_RX || self.remaining == 0 {
             return false;
         }
         // The increment range was checked when EN rose. M0AR is the programmed base.

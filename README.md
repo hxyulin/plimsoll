@@ -5,7 +5,7 @@ models. The first target is the STM32H723. The name comes from the load line on 
 
 The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
 TIM2 counting, USART driver-enable timing, FDCAN bus-off recovery, interrupt arbitration,
-SysTick and USART3 receive DMA. It has no external dependencies.
+SysTick and USART3 FIFO reception with DMA. It has no external dependencies.
 Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
 comparisons are optional.
 
@@ -33,6 +33,8 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `KEEL=/path/to/keel just interrupts` | [CMSIS guest](probes/interrupts/README.md) with relocated vectors, nested handlers and DMA fault recovery |
 | `just prove-nvic` | [NVIC](docs/nvic.md) preemption and return for DMA and SysTick under all priority groupings |
 | `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
+| `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order through overrun and cancellation of a DMA transfer |
+| `KEEL=/path/to/keel just embassy-usart` | [Embassy receive replay](probes/embassy-usart/README.md) including cancellation, missed wakeups and DMA errors |
 | `just prove-dma` | [DMA1 stream 0](docs/dma.md) two-byte receive block, status, error and interrupt behavior |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
 | `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
@@ -49,7 +51,8 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 
 The [ST HAL probe](probes/st-gpio/README.md) and [interrupt replay](probes/interrupts/README.md)
 use Arm GNU GCC. The interrupt replay requires [Keel with SysTick and PendSV][interrupt-keel].
-The [Embassy probe](probes/embassy-gpio/README.md) uses stock Rust. All three need a local
+The [Embassy GPIO](probes/embassy-gpio/README.md) and [USART](probes/embassy-usart/README.md)
+probes use stock Rust. The USART replay also needs Thumb MOV to PC. These probes need a local
 [Keel](https://github.com/hxyulin/keel) checkout. The [compiler comparison][compiler] also
 needs a compatible Flux checkout. The [Rattle comparison](probes/rattle-x86/README.md) uses
 Lean and a Keel release binary. The default CI job only needs the host Rust toolchain.

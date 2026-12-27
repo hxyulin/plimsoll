@@ -1,0 +1,95 @@
+# Embassy USART3 and DMA receive replay
+
+Run `KEEL=/path/to/keel just embassy-usart` from the repository root with the pinned
+Rust toolchain, the `thumbv7em-none-eabihf` target, shasum and [Keel with MOV to PC][keel].
+The [runner](run.sh) builds a [standalone Rust guest](guest.rs) from its locked dependencies
+with LTO, overflow checks, one codegen unit and release optimization levels `s` and `3`.
+It prints the compiler version and both image digests. This simulation image assumes host
+initialization and contains test breakpoints. Never flash it.
+
+**A passing replay reproduces known failures in embassy-stm32 0.6.0.** The [host](driver.rs)
+checks the outcomes below, including the specific panic and stalled task. A change to any of
+those behaviors warrants review. The driver and its interrupt handlers are unmodified.
+
+## Observations
+
+- Strict register checking rejects the first write of status bits 27, 23 and 22 into
+  USART_ICR. [Embassy copies ISR into ICR][clear]. TXFT, TXFE and REACK occupy positions
+  reserved in ICR ([RM0468 Rev 3 §53.8.11][icr]). The remaining experiments explicitly
+  assume the reserved writes have no effect. Only the probe adapter masks those bits.
+- A framing error immediately after the [DMAR readback][arm] can leave
+  `read_until_idle` pending. The [handler][irq] disables EIE and DMAR before the task
+  registers its waker. Idle setup then clears the error. The pending task has no wake,
+  the stream is enabled with four bytes remaining, and four subsequent good characters
+  without a gap produce no transfer or interrupt. Moving the error to just before the
+  readback returns `Framing`. A future idle interrupt or external cancellation could
+  still change the outcome.
+- After 18 characters numbered 1 through 18 without DMA service, the task reports
+  `Overrun`. Two software reads consume characters 1 and 2. With immediate DMA service
+  on rearm, the next four-byte read returns 3 through 6 from the old queue. A reported
+  overrun alone does not establish a new packet boundary.
+- A failed destination write on the third beat sets TEIF0. [The DMA handler][dma] panics
+  in exception 27. The replay requires breakpoint 255 there, the two-byte prefix intact
+  and an untouched suffix. This stimulus is a memory bus failure, separate from serial input.
+- Normal completion, completion before the first poll of the transfer, idle after one to
+  three bytes, framing and noise after one byte, and cancellation after zero through four
+  bytes all permit a clean next transfer. Cancellation also supplies a late character
+  before rearming. The previous buffer and its guard bytes must stay unchanged.
+
+## Scheduling and memory
+
+The task polls on entry and after a real interrupt wake. It yields a marker on Pending.
+The host injects inputs at that boundary or between instructions. For the framing error
+sweep, it clones CPU, memory and devices after every instruction from the DMAR enable
+store through the first Pending marker, then injects exactly one error in each copy.
+The control uses fixed-length `read`. Each copy must either report `Framing` or exhibit
+the stalled state above. Unexpected panics, other errors and budget exhaustion fail.
+The main trace allows 32,768 steps and each injected continuation allows 4,096.
+
+| rustc 1.100.1 | Flash bytes | BSS bytes | Largest observed stack in bytes | Stalls / boundaries for `read_until_idle` | Stalls / boundaries for `read` |
+|---|---:|---:|---:|---:|---:|
+| `s` | 11,044 | 532 | 672 | 6 / 145 | 0 / 132 |
+| `3` | 11,668 | 532 | 640 | 6 / 147 | 0 / 140 |
+
+Both images stalled at offsets 2 through 7, counting the DMAR store as zero. These are
+instruction boundaries for one compiled path. They provide neither time probabilities
+nor a general stack bound. Stack use is the largest sampled displacement of MSP, including
+exception frames. The linker reserves 16 KiB for the stack. DMA buffers occupy two separate
+four-byte slots in a 17-byte SRAM1 fixture that also holds guard bytes and a scenario byte.
+
+## Isolating the missed wakeup
+
+In a separate control build of the same v4 USART driver, the only source change was to
+pass `regs::Isr(sr.0 & (1 << 4))` instead of `sr` to `clear_interrupt_flags` in the
+[idle setup block][arm]. This preserves a concurrent framing error for the first poll.
+The host expected `Framing` after the DMAR check and required an empty list of stalls.
+All 146 size-optimized and 148 speed-optimized injection points returned `Framing`.
+The reserved-bit write at the earlier clear, overrun behavior and DMA panic remained.
+This experiment isolates one race on the simulated device. It does not test other USART
+versions or qualify a driver patch. The locked guest uses the original crate.
+
+## Assumptions
+
+The [linker script](probe.ld) places the initial stack pointer and handlers in flash at
+0x08000000. Keel starts with VTOR there and zeroed DTCM. The guest runs Embassy initialization
+and the public `UartRx::new` constructor. A startup fixture supplies a ready 64 MHz HSI,
+settled power status, flash settings, no cache and clocked D2 SRAM1. Only listed startup
+registers are backed. The fixture stores configuration and assumes ready signals settle
+between accesses. It does not verify reset pulses, oscillator timing or the full clock tree
+([RM0468 Rev 3 §§4.9, 6.8, 8.7, 12.4.26 and DBGMCU_CR][rm]).
+
+The host checks PD9 AF7 ([DS13313 Rev 5 Table 8][ds]), peripheral clocks, 1 Mbaud 8N1
+configuration and memory effects. The [USART3 receiver](../../docs/usart-rx.md),
+[DMA](../../docs/dma.md) and [NVIC](../../docs/nvic.md) use separate register models.
+The run assumes immediate interrupt delivery when eligible and explicit DMA service.
+It does not establish behavior for other USARTs, line formats, executors or silicon revisions.
+No board capture was used.
+
+[keel]: https://github.com/hxyulin/keel/commit/da95381ee16403b2b10bb2787740375a3606d0e2
+[clear]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L2098-L2102
+[arm]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L819-L881
+[irq]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L41-L85
+[dma]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/dma/dma_bdma.rs#L15-L38
+[rm]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf
+[icr]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=2138
+[ds]: https://www.st.com/resource/en/datasheet/stm32h723vg.pdf

@@ -63,8 +63,14 @@ two higher-priority DMA requests and a deferred PendSV. A second trace injects a
 DMA write and requires a complete replacement frame. It starts at a configured receiver
 and uses explicit clock and request inputs. There is no timing or bus bandwidth claim.
 
-The [TIM2, USART and FDCAN checks](../crates/plimsoll/README.md) drive register transactions
-and external events directly. They exclude the board clock tree, transceiver and motor peers.
+The [Embassy USART3 probe](../probes/embassy-usart/README.md) executes the driver's
+receive futures and both handlers. It enumerates single framing errors during the first poll
+and separately reproduces a reserved register write, stale data after overrun and a DMA panic.
+The [receiver model](usart-rx.md) has independent FIFO and cancellation proofs. A passing
+replay means the recorded outcomes still reproduce, including the failures.
+
+The [TIM2, USART transmit and FDCAN checks](../crates/plimsoll/README.md) use register
+transactions and external events. They exclude the board clock tree, transceiver and motor peers.
 A driver replay for each peripheral needs a separate observable contract.
 
 ## Other architectures

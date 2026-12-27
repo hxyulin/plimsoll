@@ -1,12 +1,13 @@
 //! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
 //! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
 
-use super::{Dma1Stream0, Exception, Nvic, RegisterError, SysTick};
+use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart_rx::Usart3Rx};
 
 const VTOR: u32 = 0xe000_ed08;
+const USART3_IRQ: u16 = 39;
 const DMA1_STREAM0_IRQ: u16 = 11;
 
-/// A privileged interrupt subsystem with SysTick, PendSV and DMA1 stream 0.
+/// A privileged interrupt subsystem with SysTick, PendSV, USART3 and DMA1 stream 0.
 /// VTOR starts at the reset alias (zero). The caller maps the vector table
 /// and supplies clock edges and USART3 requests at observable bus boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -15,10 +16,12 @@ pub struct Interrupts {
     nvic: Nvic,
     systick: SysTick,
     dma: Dma1Stream0,
+    rx: Usart3Rx,
 }
 
 impl Interrupts {
     /// Read one absolute MMIO address. Reading SysTick CTRL consumes COUNTFLAG.
+    /// Reading USART3 RDR removes the oldest available character.
     ///
     /// # Errors
     ///
@@ -29,13 +32,17 @@ impl Interrupts {
                 dst.copy_from_slice(&self.vtor.to_le_bytes());
                 Ok(())
             }
+            0x4000_4800..=0x4000_4bff => {
+                self.rx.read(addr, dst)?;
+                self.sample_usart()
+            }
             0xe000_e010..=0xe000_e01f => self.systick.read(addr, dst),
             0x4002_0000..=0x4002_03ff | 0x4002_0800..=0x4002_0bff => self.dma.read(addr, dst),
             _ => self.nvic.read(addr, dst),
         }
     }
 
-    /// Write one absolute MMIO address. Changes to DMA flags and enables
+    /// Write one absolute MMIO address. Changes to DMA or USART flags and enables
     /// immediately change the sampled interrupt line.
     ///
     /// # Errors
@@ -51,6 +58,10 @@ impl Interrupts {
                 }
                 self.vtor = value;
                 Ok(())
+            }
+            0x4000_4800..=0x4000_4bff => {
+                self.rx.write(addr, src)?;
+                self.sample_usart()
             }
             0xe000_e010..=0xe000_e01f => self.systick.write(addr, src),
             0x4002_0000..=0x4002_03ff | 0x4002_0800..=0x4002_0bff => {
@@ -78,7 +89,43 @@ impl Interrupts {
         Ok(())
     }
 
-    /// Deliver one RX request. The callback writes a byte into DMA-accessible
+    /// Supply one completed USART3 line event. DMA service is a separate bus operation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a disabled receiver and error inputs outside DMA reception.
+    pub fn usart3_input(&mut self, event: RxEvent) -> Result<(), RegisterError> {
+        self.rx.input(event)?;
+        self.sample_usart()
+    }
+
+    fn sample_usart(&mut self) -> Result<(), RegisterError> {
+        self.nvic.set_level(USART3_IRQ, self.rx.irq_asserted())
+    }
+
+    /// Service at most one pending receive request. Acknowledgement consumes the
+    /// oldest character even if its subsequent SRAM write fails.
+    ///
+    /// # Errors
+    ///
+    /// Propagates failure to sample either peripheral's interrupt line.
+    pub fn service_usart3_dma(
+        &mut self,
+        write: impl FnOnce(u32, u8) -> bool,
+    ) -> Result<bool, RegisterError> {
+        let Some(byte) = self.rx.request() else {
+            return Ok(false);
+        };
+        let acknowledged = self.usart3_rx(byte, write)?;
+        if acknowledged {
+            self.rx.pop();
+            self.sample_usart()?;
+        }
+        Ok(acknowledged)
+    }
+
+    /// Inject a request directly at DMA, bypassing the USART receiver. Use
+    /// [Self::service_usart3_dma] for FIFO reception. The callback writes into DMA-accessible
     /// memory and reports bus success. A false return value from this method
     /// means the stream did not acknowledge the request.
     ///

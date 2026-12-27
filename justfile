@@ -45,6 +45,10 @@ prove-tim2:
 prove-usart:
     just _prove usart
 
+# Check USART3 FIFO order, overrun and cancellation of a DMA receive.
+prove-usart-rx:
+    just _prove usart_rx
+
 # Prove how a dominant gap affects FDCAN recovery.
 prove-fdcan:
     just _prove fdcan
@@ -75,6 +79,10 @@ flux-gpio-startup:
 # Run Embassy GPIO through the same Keel adapter.
 embassy-gpio:
     sh probes/embassy-gpio/run.sh
+
+# Replay the Embassy USART3 and DMA drivers with interrupt scheduling and fault injection.
+embassy-usart:
+    sh probes/embassy-usart/run.sh
 
 # Check Keel-assembled arithmetic against Rattle's Lean definitions.
 rattle-x86:

@@ -4,7 +4,7 @@
 through DMAMUX1 channel 0. Each call to `usart3_rx` supplies one request and the byte in
 USART3_RDR. The stream uses DMA flow control, direct mode and single-byte transfers.
 The caller provides clocked devices, a configured receiver with DMAR set and a memory
-bus. Time advances between requests at the caller's discretion.
+bus. Use [USART3 FIFO reception](usart-rx.md) to derive requests from received characters.
 
 ## Register contract
 
@@ -14,7 +14,7 @@ Unsupported accesses and configurations return `RegisterError` before changing s
 
 | Address | Register | Supported behavior |
 |---|---|---|
-| 0x40020800 | DMAMUX1_C0CR | Request 45 selects USART3 RX. Zero disconnects the stream. |
+| 0x40020800 | DMAMUX1_C0CR | Request 45 selects USART3 RX. Zero disconnects the stream. EGE can be set with NBREQ and SE at zero. |
 | 0x40020000 | DMA1_LISR | Read the sticky stream 0 event flags. |
 | 0x40020008 | DMA1_LIFCR | Write ones to clear individual flags. The full stream mask is 0x3D. |
 | 0x40020010 | DMA1_S0CR | EN, interrupt enables, MINC, CIRC, priority and TRBUFF. |
@@ -25,6 +25,7 @@ Unsupported accesses and configurations return `RegisterError` before changing s
 
 [Tables 98 and 118][mux] map request 45 to USART3 RX and DMAMUX1 channel 0 to DMA1
 stream 0. See also §§17.4.4 and 17.6.1 for request selection and access widths.
+The optional event output from EGE has no connected consumer (§17.4.4).
 The [USART DMA protocol][usart] and §53.8.12 define the RDR source.
 
 A four-byte reception can start with request 45, PAR 0x40004824, M0AR 0x30000000,
@@ -53,8 +54,10 @@ map. A callback returning false represents a failed write and must leave memory 
 - The external IRQ 11 level is the OR of enabled HTIF0, TCIF0 and TEIF0 flags.
   Status reads leave them set. Clearing one leaves any others asserted
   ([§§15.3.20, 15.4 and 15.5.1–10][flags], [Table 140][irq]).
-- While enabled, writes to NDTR, PAR and M0AR are ignored. The model accepts EN
-  and interrupt enable updates and rejects changes to the remaining CR fields.
+- While enabled, NDTR, PAR, M0AR, PL and MINC are protected (§§15.5.5–8).
+  A stop store can clear EN and TRBUFF while leaving PL and MINC intact. The model
+  accepts interrupt enable updates and rejects live changes to CIRC or clearing
+  TRBUFF while continuing a transfer.
   FIFO status reports empty between beats. No FIFO overrun or direct mode error
   can arise without overlapping requests.
 

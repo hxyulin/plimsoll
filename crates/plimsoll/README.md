@@ -10,8 +10,9 @@ Run `cargo test --locked -p plimsoll` from the workspace root. See the
 
 [`Interrupts`](src/stm32h723/interrupts.rs) connects [SysTick](../../docs/systick.md) and
 [DMA1 stream 0](../../docs/dma.md) to the [NVIC](../../docs/nvic.md). It takes absolute
-register addresses, explicit processor and reference clocks, and one USART3 receive request
-at a time. The caller provides a DMA memory write callback. Clock and memory effects stay
+register addresses, explicit clocks and [USART3 receive events](../../docs/usart-rx.md).
+Call `usart3_input` for each line observation and `service_usart3_dma` for each bus grant.
+The caller provides a DMA memory write callback. Clock and memory effects stay
 independent of CPU instruction count.
 
 VTOR at 0xE000ED08 starts at zero and takes aligned 32-bit accesses. The highest external
@@ -22,7 +23,7 @@ is 256 words. The model rejects table bases that are not 1 KiB aligned. See
 Call `select(primask)` to get the exception and its vector word address. Fetch the handler
 and stack the interrupted CPU context. Call `accept` only after both succeed and before any
 new stimulus. On successful exception return call `complete` before selecting again. The
-model samples the DMA interrupt line after each request and register write. It keeps
+model samples the DMA and USART interrupt lines after device events and register accesses. It keeps
 COUNTFLAG independent of SysTick pending state.
 
 The [host tests](tests/interrupts.rs) check the connection without a CPU. The

@@ -252,3 +252,17 @@ fn only_the_documented_serial_receive_subset_is_accepted_at_enable() {
     );
     assert_eq!(dma, enabled);
 }
+
+#[test]
+fn a_single_stop_store_leaves_protected_priority_and_increment_fields_intact() {
+    let mut dma = configured(4);
+    set(&mut dma, 0x4002_0800, 0x22d);
+    assert_eq!(word(&dma, 0x4002_0800), 0x22d);
+    set(&mut dma, 0x4002_0010, 0x0013_0415);
+    assert!(dma.usart3_rx(1, |_, _| true));
+    set(&mut dma, 0x4002_0010, 0x14);
+    assert_eq!(word(&dma, 0x4002_0010) & 0x30401, 0x30400);
+    assert_eq!(word(&dma, 0x4002_0014), 3);
+    assert_eq!(word(&dma, 0x4002_0000), 0x20);
+    assert!(dma.irq_asserted());
+}
