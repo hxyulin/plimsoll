@@ -3,6 +3,7 @@
 mod adc;
 mod dma;
 mod exti;
+pub mod extra;
 mod fdcan;
 mod gpio;
 mod gpiod;
@@ -14,6 +15,7 @@ mod octospi;
 mod pwm_timer;
 mod rcc;
 mod rtc_backup;
+pub mod soc;
 mod spi;
 mod systick;
 mod tim2;
@@ -24,6 +26,7 @@ mod usb;
 pub use adc::Adc1;
 pub use dma::{Dma1, Dma1 as Dma1Stream0, DmaBeat};
 pub use exti::Exti;
+pub use extra::{Adc3, Bdma, CrcUnit, Dcmi, RtcCalendar, Wwdg1};
 pub use fdcan::{CanFrame, CanLevel, Fdcan1, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
 pub use gpiod::{GpioDrive, Gpiod};
@@ -35,6 +38,10 @@ pub use octospi::{OctoSpi, OctoSpiPhase, OctoSpiTransaction};
 pub use pwm_timer::{PwmEvents, PwmOutput, PwmTimer, PwmTimerKind};
 pub use rcc::{Rcc, ResetCause};
 pub use rtc_backup::RtcBackup;
+pub use soc::{
+    Crs, Dbgmcu, DmaController, DmaMemory, FdcanBank, FlashCtrl, GpioBanks, Mpu, MpuAccess,
+    NoTarget, OctoSpim, PinLevel, Region, Rng, Scb, SerialBank, Stm32h723, SystemBlock,
+};
 pub use spi::Spi;
 pub use systick::SysTick;
 pub use tim2::Tim2;

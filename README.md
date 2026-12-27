@@ -21,6 +21,8 @@ comparisons are optional.
 | [Exti](docs/system-peripherals.md#exti-and-syscfg) | SYSCFG routing and GPIO edge interrupts |
 | [Adc1](docs/system-peripherals.md#adc1) | Regular conversions from explicit samples |
 | [RtcBackup](docs/system-peripherals.md#rtc-backup) | Protected backup words across system resets |
+| [Stm32h723](docs/soc.md) | Unified SoC bus: GPIO A–H, DMA1/2, 8 UARTs, FDCAN1–3 shared RAM, MPU/SCB/RNG/CRS/DBGMCU/OCTOSPIM/FLASH |
+| [Dcmi, Adc3, Wwdg1, CrcUnit, Bdma, RtcCalendar](docs/extra-peripherals.md) | Camera, 12-bit ADC3 internal channels, window watchdog, CRC, D3 BDMA and RTC calendar/tamper |
 
 ## Local checks
 
