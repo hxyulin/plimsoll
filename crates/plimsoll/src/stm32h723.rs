@@ -11,7 +11,7 @@ mod tim2;
 mod usart;
 mod usart3;
 
-pub use dma::{Dma1, Dma1 as Dma1Stream0};
+pub use dma::{Dma1, Dma1 as Dma1Stream0, DmaBeat};
 pub use fdcan::{CanLevel, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
 pub use gpiod::{GpioDrive, Gpiod};

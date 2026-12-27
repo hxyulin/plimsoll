@@ -215,6 +215,17 @@ impl Stream {
 
 const SHIFTS: [u32; 4] = [0, 6, 16, 22];
 
+/// Peripheral effect of a granted USART3 request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaBeat {
+    /// Consume the offered RDR byte, including on a failed memory write.
+    Receive,
+    /// Queue the fetched byte in TDR.
+    Transmit(u8),
+    /// A source read failed. Leave the transmitter alone.
+    ReadError,
+}
+
 /// Eight DMA1 streams with byte transfers to and from USART3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dma1 {
@@ -243,7 +254,7 @@ impl Dma1 {
             }
             let base = (address - LISR) as usize;
             let mut flags = 0;
-            for (i, shift) in SHIFTS.into_iter().enumerate() {
+            for (i, shift) in SHIFTS.iter().enumerate() {
                 flags |= self.streams[base + i].flags << shift;
             }
             dst.copy_from_slice(&flags.to_le_bytes());
@@ -264,7 +275,7 @@ impl Dma1 {
                 return Err(RegisterError::Configuration);
             }
             let base = (address - LIFCR) as usize;
-            for (i, shift) in SHIFTS.into_iter().enumerate() {
+            for (i, shift) in SHIFTS.iter().enumerate() {
                 self.streams[base + i].flags &= !(clear >> shift);
             }
             return Ok(());
@@ -296,55 +307,48 @@ impl Dma1 {
         self.streams[0].irq_asserted()
     }
 
-    pub(super) fn levels(&self) -> [bool; 8] {
-        self.streams.map(|s| s.irq_asserted())
+    pub(super) fn level(&self, index: usize) -> bool {
+        self.streams[index].irq_asserted()
     }
 
     // RM0468 §15.3.6. Replace only on strictly higher priority.
     fn select(&mut self, rx: bool, tx: bool) -> Option<&mut Stream> {
-        let mut best: Option<&mut Stream> = None;
-        for s in &mut self.streams {
-            if s.remaining != 0
-                && ((rx && s.route() == USART3_RX) || (tx && s.route() == USART3_TX))
-                && best
-                    .as_ref()
-                    .is_none_or(|b| s.control & PL > b.control & PL)
-            {
-                best = Some(s);
+        let mut best = None;
+        let mut priority = 0;
+        for (i, s) in self.streams.iter().enumerate() {
+            let pending = (rx && s.route() == USART3_RX) || (tx && s.route() == USART3_TX);
+            if pending && s.remaining != 0 && (best.is_none() || s.control & PL > priority) {
+                best = Some(i);
+                priority = s.control & PL;
             }
         }
-        best
+        Some(&mut self.streams[best?])
     }
 
     /// Inject one receive request. A failed write still consumes the byte.
     pub fn usart3_rx(&mut self, byte: u8, write: impl FnOnce(u32, u8) -> bool) -> bool {
-        let Some(s) = self.select(true, false) else {
-            return false;
-        };
-        s.finish(write(s.address(), byte));
-        true
+        self.grant(Some(byte), false, |_| unreachable!(), write)
+            .is_some()
     }
 
-    pub(super) fn grant(
+    /// Supply the oldest RDR byte if requested and whether TDR requests data.
+    /// Apply the returned peripheral effect before the next grant. A failed memory
+    /// access (None on read or false on write) stops the stream. No grant returns None.
+    pub fn grant(
         &mut self,
-        port: &mut super::usart3::Usart3,
+        rx: Option<u8>,
+        tx: bool,
         read: impl FnOnce(u32) -> Option<u8>,
         write: impl FnOnce(u32, u8) -> bool,
-    ) -> Result<bool, RegisterError> {
-        let Some(s) = self.select(port.request().is_some(), port.tx_request()) else {
-            return Ok(false);
-        };
-        let success = if s.control & M2P == 0 {
-            let byte = port.request().ok_or(RegisterError::State)?;
-            port.pop();
-            write(s.address(), byte)
-        } else if let Some(byte) = read(s.address()) {
-            port.write(USART3_TDR, &[byte])?;
-            true
+    ) -> Option<DmaBeat> {
+        let s = self.select(rx.is_some(), tx)?;
+        if s.control & M2P == 0 {
+            s.finish(write(s.address(), rx?));
+            Some(DmaBeat::Receive)
         } else {
-            false
-        };
-        s.finish(success);
-        Ok(true)
+            let byte = read(s.address());
+            s.finish(byte.is_some());
+            Some(byte.map_or(DmaBeat::ReadError, DmaBeat::Transmit))
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
 //! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
 
-use super::{Dma1, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
+use super::{Dma1, DmaBeat, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
 
 const VTOR: u32 = 0xe000_ed08;
 const USART3_IRQ: u16 = 39;
@@ -129,10 +129,18 @@ impl Interrupts {
         read: impl FnOnce(u32) -> Option<u8>,
         write: impl FnOnce(u32, u8) -> bool,
     ) -> Result<bool, RegisterError> {
-        let granted = self.dma.grant(&mut self.usart, read, write)?;
+        match self
+            .dma
+            .grant(self.usart.request(), self.usart.tx_request(), read, write)
+        {
+            None => return Ok(false),
+            Some(DmaBeat::Receive) => self.usart.pop(),
+            Some(DmaBeat::Transmit(byte)) => self.usart.write(0x4000_4828, &[byte])?,
+            Some(DmaBeat::ReadError) => {}
+        }
         self.sample_dma()?;
         self.sample_usart()?;
-        Ok(granted)
+        Ok(true)
     }
 
     /// Service at most one pending receive request. Acknowledgement consumes the
@@ -176,8 +184,8 @@ impl Interrupts {
     }
 
     fn sample_dma(&mut self) -> Result<(), RegisterError> {
-        for (irq, level) in DMA1_IRQS.into_iter().zip(self.dma.levels()) {
-            self.nvic.set_level(irq, level)?;
+        for (i, &irq) in DMA1_IRQS.iter().enumerate() {
+            self.nvic.set_level(irq, self.dma.level(i))?;
         }
         Ok(())
     }

@@ -242,15 +242,18 @@ impl<'a> Board<'a> {
     fn beat(&mut self) -> bool {
         let memory = &mut self.sram;
         self.io
-            .service_usart3_dma(|addr, b| {
-                let offset = addr.checked_sub(SRAM).unwrap() as usize;
-                assert!(matches!(offset,0..=3|8..=11));
-                if self.case == Case::FailedWrite && offset == 2 {
-                    return false;
-                }
-                memory[offset] = b;
-                true
-            })
+            .grant_usart3_dma(
+                |_| unreachable!("RX wins ties on stream 0"),
+                |addr, b| {
+                    let offset = addr.checked_sub(SRAM).unwrap() as usize;
+                    assert!(matches!(offset,0..=3|8..=11));
+                    if self.case == Case::FailedWrite && offset == 2 {
+                        return false;
+                    }
+                    memory[offset] = b;
+                    true
+                },
+            )
             .unwrap()
     }
 
@@ -948,7 +951,9 @@ fn dropping_write_at_every_byte_and_granting_during_cleanup_preserves_the_wire_p
                 let mut steps = 0;
                 while board.marker.is_none() {
                     let mut branch = board.clone();
+                    let enabled = branch.reg(TX_CR) & 1 != 0;
                     let extra = branch.tx_beat(n, false);
+                    assert_eq!(extra, enabled);
                     restart_write(branch, cpu.clone(), fixed, n + usize::from(extra));
                     assert_eq!(board.step(&mut cpu), Ok(None));
                     steps += 1;
