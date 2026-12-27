@@ -36,25 +36,27 @@ can still reflect a shared misunderstanding of the hardware.
 For STM32H723 use [RM0468][rm], [DS13313][ds], [ES0491][errata] and the
 [Cortex-M7 programming manual][pm]. Cite the revision actually used by each test.
 
-## Integration order
+## Driver and compiler comparisons
 
-- The [GPIO model](../crates/plimsoll/README.md) covers output latch changes. Its
-  [probe](../probes/st-gpio/README.md) compiles [ST's STM32H7 HAL][st] with matching CMSIS
-  Device and Core headers and runs the resulting Thumb instructions through [Keel][keel].
-- Exercise the same contract through [Embassy][embassy]. Check the visible state and events.
-  Exact instruction sequences and the number of register reads may differ.
-- Compare compiler outputs using identical fixtures. Keep the guest compiler selectable.
-  A custom Rust compiler can join once it emits the required Thumb code and calling convention.
-- Revisit timers, USART driver-enable timing and FDCAN recovery one contract at a time.
-  Board clocks, external devices and application expectations belong in downstream scenarios.
+The [ST probe](../probes/st-gpio/README.md) builds [ST's STM32H7 HAL][st] with matching
+CMSIS headers. The [Embassy probe](../probes/embassy-gpio/README.md) builds [Embassy][embassy]
+with rustc. Both run on [Keel][keel] and check the same four GPIO effects from every initial
+latch value. ST uses a multi-pin write where Embassy issues individual stores. Each probe
+checks its own intermediate states so a later write cannot hide a wrong earlier one.
+
+The [compiler comparison](../probes/flux-thumb/README.md) runs the same fixed-width Rust
+function through rustc and a Flux-to-Keel adapter. Each binary must agree with the GPIO
+model. This test excludes driver initialization, pointers and runtime support.
+
+The [TIM2, USART and FDCAN checks](../crates/plimsoll/README.md) drive register transactions
+and external events directly. They exclude the board clock tree, transceiver and motor peers.
+A driver replay for each peripheral needs a separate observable contract.
 
 ## Other architectures
 
-[Rattle's x86 model][rattle] separates instruction semantics from its execution environment.
-Evaluate it through a small set of instruction traces with defined initial state, expected
-register changes, memory effects and faults. Compare only architecturally defined outcomes.
-A translation of the semantics would need its own correctness evidence. Keep that evaluation
-independent of STM32 peripheral work.
+The [x86 comparison](../probes/rattle-x86/README.md) runs Keel-assembled traces and compares
+arithmetic results, memory and defined flags with [Rattle's Lean scalar operations][rattle].
+It checks a small instruction subset. It does not exercise Rattle's decoder or process runner.
 
 [rm]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf
 [ds]: https://www.st.com/resource/en/datasheet/stm32h723vg.pdf

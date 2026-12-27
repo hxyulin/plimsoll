@@ -3,9 +3,9 @@
 Plimsoll is a Rust workspace for testing firmware drivers against independently specified device
 models. The first target is the STM32H723. The name comes from the load line on a ship.
 
-The first working model is the **STM32H723 GPIO output latch**. You can test it directly,
-prove the set/reset rule with Kani, or execute ST's compiled GPIO driver through Keel.
-The host library has no external dependencies.
+The [device library][devices] models GPIO output, TIM2 counting, USART driver-enable timing
+and FDCAN bus-off recovery. It has no external dependencies. Each model covers a documented
+subset of the peripheral. CPU execution, proofs and driver comparisons are optional.
 
 ## Local checks
 
@@ -23,20 +23,33 @@ The repository pins the compiler and commits the lockfile.
 If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository checks run with
 `prek run --all-files`.
 
-## GPIO checks
+## Verification checks
 
 | Command | Scope |
 |---|---|
+| `just test` | Register tests for all four peripherals |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
 | `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
 | `KEEL=/path/to/keel just hal-gpio` | The STM32CubeH7 GPIO driver at two optimization levels, starting from every latch value |
+| `KEEL=/path/to/keel just embassy-gpio` | Embassy Flex operations starting from every latch value |
+| `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-thumb` | Compare one fixed-width Rust function with rustc and Flux plus Keel |
+| `just prove-tim2` | One unprescaled counter step, overflow and channel 1 compare across the full register range |
+| `just prove-usart` | Every TX and DE sample for a single byte or two contiguous bytes |
+| `just prove-fdcan` | Recovery after any partial idle sequence, one dominant gap and a final idle run |
+| `KEEL=/path/to/keel just rattle-x86` | Compare ADD, ADC and SBB effects against Rattle's scalar operations |
 
-The optional [HAL probe](probes/st-gpio/README.md) needs an Arm GNU toolchain and a local
-Keel checkout with Thumb support. It downloads pinned ST sources unless you supply a local
-SDK. Only the register tests run in the default CI job. The [device documentation][gpio]
-lists the model assumptions and proof boundary.
+The [ST HAL probe](probes/st-gpio/README.md) uses Arm GNU GCC. The
+[Embassy probe](probes/embassy-gpio/README.md) uses stock Rust. Both need a local
+[Keel](https://github.com/hxyulin/keel) checkout. The [compiler comparison][compiler] also
+needs a compatible Flux checkout. The [Rattle comparison](probes/rattle-x86/README.md) uses
+Lean and a Keel release binary. The default CI job only needs the host Rust toolchain.
 
-[gpio]: crates/plimsoll/README.md
+The probes were tested with [Keel at `810ca78e6`][tested].
+
+[compiler]: probes/flux-thumb/README.md
+[tested]: https://github.com/hxyulin/keel/commit/810ca78e6911ea9c40bd75fcca0e38728866d376
+
+[devices]: crates/plimsoll/README.md
 
 ## How it fits together
 

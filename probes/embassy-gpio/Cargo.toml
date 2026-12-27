@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "embassy-gpio-guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "embassy-gpio-guest"
+path = "guest.rs"
+test = false
+bench = false
+
+[dependencies]
+embassy-stm32 = { version = "=0.6.0", default-features = false, features = ["stm32h723vg"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+overflow-checks = true

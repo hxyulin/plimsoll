@@ -1,16 +1,19 @@
 [workspace]
 
 [package]
-name = "plimsoll-st-gpio"
+name = "plimsoll-gpio-probe"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[lib]
+path = "gpio.rs"
 
 [[test]]
 name = "driver"
 path = "driver.rs"
 
-[dev-dependencies]
+[dependencies]
 keel-thumb-interp = { path = "../keel/crates/keel-thumb-interp" }
 plimsoll = { path = "../plimsoll/crates/plimsoll" }
 

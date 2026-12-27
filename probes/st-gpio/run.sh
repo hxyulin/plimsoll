@@ -2,19 +2,11 @@
 # Invoke from the workspace root. Keep the host workspace independent of the local CPU engine.
 set -eu
 : "${KEEL:?Set KEEL to a checkout containing crates/keel-thumb-interp}"
-test -f "$KEEL/crates/keel-thumb-interp/Cargo.toml" || {
-    echo "No keel-thumb-interp crate under $KEEL" >&2
-    exit 1
-}
 arm-none-eabi-gcc --version
 probe=$PWD/probes/st-gpio
 work=$(mktemp -d "${RAMTMP:-${TMPDIR:-/tmp}}/plimsoll-gpio.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/runner"
-ln -s "$(cd "$KEEL" && pwd)" "$work/keel"
-ln -s "$PWD" "$work/plimsoll"
-cp "$probe/Cargo.toml.in" "$work/runner/Cargo.toml"
-cp "$probe/Cargo.lock" "$probe/driver.rs" "$work/runner/"
 
 # STM32CubeH7 v1.12.1 and its two submodule revisions. Compile only the checked files.
 cube=STM32CubeH7/f5c0b7a2b1f6eb26fde150f72edb2d7deb647066
@@ -50,4 +42,4 @@ for opt in O0 O2; do
     arm-none-eabi-objcopy -O binary -j .text "$image.elf" "$image.bin"
     shasum -a 256 "$image.bin"
 done
-cargo test --manifest-path "$work/runner/Cargo.toml" --locked --release --test driver -- --nocapture
+sh probes/keel/run.sh "$probe" "$work"

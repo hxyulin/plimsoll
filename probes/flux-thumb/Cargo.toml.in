@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "plimsoll-flux-leaf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "compile"
+path = "compile.rs"
+
+[dependencies]
+flux-hir = { path = "../flux/crates/flux-hir" }
+flux-mir = { path = "../flux/crates/flux-mir" }
+flux-codegen = { path = "../flux/crates/flux-codegen" }
+# run.sh supplies Keel dependencies at the exact revision used by Flux.

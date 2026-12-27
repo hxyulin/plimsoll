@@ -1,5 +1,35 @@
 //! STM32H723 peripherals. The caller selects the instance and supplies its clock and reset state.
 
+mod fdcan;
 mod gpio;
+mod tim2;
+mod usart;
 
+pub use fdcan::{CanLevel, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
+pub use tim2::Tim2;
+pub use usart::UsartTx;
+
+/// Diagnostic for a register transaction outside a device's supported subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegisterError {
+    /// The register, alignment or transfer direction is unsupported.
+    Access,
+    /// Reserved bits, a disabled mode or another unmodeled configuration was requested.
+    Configuration,
+    /// The operation requires a different device state.
+    State,
+}
+
+impl core::fmt::Display for RegisterError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Access => "unsupported register access",
+            Self::Configuration => "unsupported device configuration",
+            Self::State => "operation is unavailable in this device state",
+        })
+    }
+}
+
+impl core::error::Error for RegisterError {}

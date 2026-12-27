@@ -1,14 +1,16 @@
 # STM32CubeH7 GPIO replay
 
 The [C probe](probe.c) calls the unmodified [STM32H7 HAL GPIO implementation][driver].
-The [Keel adapter](driver.rs) executes the Thumb instructions and routes GPIOD transactions
-to the same [output latch](../../crates/plimsoll/README.md) used by the register tests.
+The [Keel adapter](../keel/gpio.rs) executes the Thumb instructions and routes GPIOD
+transactions to the same [output latch](../../crates/plimsoll/README.md) used by the
+register tests. This [host test](driver.rs) checks all four effects independently of the
+[Embassy probe](../embassy-gpio/README.md).
 
 ## Running it
 
 Use a local [Keel][keel] checkout containing `crates/keel-thumb-interp` with `Cpu::step_with_bus`.
-That crate was still local during initial testing. The runner also needs Rust, Arm GNU GCC,
-`arm-none-eabi-objcopy`, `shasum` and either curl or an existing STM32CubeH7 checkout.
+The runner also needs Rust, Arm GNU GCC, `arm-none-eabi-objcopy`, `shasum` and either curl
+or an existing STM32CubeH7 checkout.
 
 From the repository root, run one of these commands.
 
@@ -24,7 +26,7 @@ the HAL and CMSIS device submodules populated to use local sources. The same che
 apply. To run offline, cache the runner's locked Rust dependencies and set
 `CARGO_NET_OFFLINE=true` as well.
 
-The [runner](run.sh) builds outside the host workspace. Its [manifest](Cargo.toml.in)
+The [runner](run.sh) builds outside the host workspace. The [manifest](../keel/Cargo.toml.in)
 links the two local checkouts through a temporary directory. The HAL, [device][device]
 and [core][core] files follow the revisions in the same Cube release. Nothing from the SDK
 is installed, patched or committed. The command reports the GCC version and image hashes.

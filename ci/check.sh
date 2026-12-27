@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
-rustfmt --check probes/st-gpio/driver.rs proofs/gpio.rs
+rustfmt --check probes/*/*.rs proofs/*.rs
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 cargo test --workspace --locked --all-features
 cargo build --workspace --locked --release --all-features

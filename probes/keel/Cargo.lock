@@ -40,7 +40,7 @@ name = "plimsoll"
 version = "0.1.0"
 
 [[package]]
-name = "plimsoll-st-gpio"
+name = "plimsoll-gpio-probe"
 version = "0.1.0"
 dependencies = [
  "keel-thumb-interp",
