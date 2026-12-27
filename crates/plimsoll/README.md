@@ -10,9 +10,9 @@ Run `cargo test --locked -p plimsoll` from the workspace root. See the
 
 [`Interrupts`](src/stm32h723/interrupts.rs) connects [SysTick](../../docs/systick.md) and
 [DMA1](../../docs/dma.md) to the [NVIC](../../docs/nvic.md). It takes absolute
-register addresses, explicit clocks and [USART3 line events](../../docs/usart-rx.md).
-Call `usart3_input` for each line observation, `advance_usart3_tx` for transmit time and
-`grant_usart3_dma` for each bus grant.
+register addresses, explicit clocks and [USART3 and UART5 line events](../../docs/usart-rx.md).
+Call `usart3_input` or `uart5_input` for each line observation, `advance_usart3_tx` for transmit time and
+`grant_dma` for each bus grant.
 The caller provides memory read and write callbacks. Clock and memory effects stay
 independent of CPU instruction count.
 

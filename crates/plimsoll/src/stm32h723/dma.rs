@@ -15,6 +15,8 @@ const USART3_RDR: u32 = 0x4000_4824;
 const USART3_RX: u32 = 45;
 const USART3_TX: u32 = 46;
 const USART3_TDR: u32 = 0x4000_4828;
+const UART5_RDR: u32 = 0x4000_5024;
+const UART5_RX: u32 = 65;
 const M2P: u32 = 1 << 6;
 const EGE: u32 = 1 << 9;
 
@@ -94,7 +96,7 @@ impl Stream {
             let mut bytes = self.mux.to_le_bytes();
             bytes[lane..lane + src.len()].copy_from_slice(src);
             let value = u32::from_le_bytes(bytes);
-            if !matches!(value & !EGE, 0 | USART3_RX | USART3_TX) {
+            if !matches!(value & !EGE, 0 | USART3_RX | USART3_TX | UART5_RX) {
                 return Err(RegisterError::Configuration);
             }
             self.mux = value;
@@ -151,12 +153,11 @@ impl Stream {
                 return Err(RegisterError::State);
             }
             // ES0491 Rev 9 §2.5.1 requires TRBUFF to avoid the USART lockup.
-            let par = if value & M2P == 0 {
-                USART3_RDR
-            } else {
-                USART3_TDR
-            };
-            if value & TRBUFF == 0 || self.peripheral != par || !self.count.is_multiple_of(2) {
+            let endpoint = matches!(
+                (self.peripheral, value & M2P),
+                (USART3_RDR | UART5_RDR, 0) | (USART3_TDR, M2P)
+            );
+            if value & TRBUFF == 0 || !endpoint || !self.count.is_multiple_of(2) {
                 return Err(RegisterError::Configuration);
             }
             let last = u32::from(self.count.saturating_sub(1));
@@ -215,7 +216,7 @@ impl Stream {
 
 const SHIFTS: [u32; 4] = [0, 6, 16, 22];
 
-/// Peripheral effect of a granted USART3 request.
+/// Peripheral effect of a granted request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaBeat {
     /// Consume the offered RDR byte, including on a failed memory write.
@@ -226,7 +227,33 @@ pub enum DmaBeat {
     ReadError,
 }
 
-/// Eight DMA1 streams with byte transfers to and from USART3.
+/// Requests offered at one bus opportunity, each with the oldest RDR byte or TDR space.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Requests {
+    pub usart3_rx: Option<u8>,
+    pub usart3_tx: bool,
+    pub uart5_rx: Option<u8>,
+}
+
+impl Requests {
+    fn pending(&self, route: u32) -> bool {
+        match route {
+            USART3_RX => self.usart3_rx.is_some(),
+            USART3_TX => self.usart3_tx,
+            UART5_RX => self.uart5_rx.is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// The request that won arbitration and what its peripheral must do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Winner {
+    Usart3(DmaBeat),
+    Uart5Receive,
+}
+
+/// Eight DMA1 streams with byte transfers to and from USART3 and from UART5.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dma1 {
     streams: [Stream; 8],
@@ -285,7 +312,12 @@ impl Dma1 {
         next.write(reg, src)?;
         let route = next.route();
         if route != 0 {
-            if (route == USART3_TX) != (next.control & M2P != 0) {
+            let source = match route {
+                USART3_RX => USART3_RDR,
+                USART3_TX => USART3_TDR,
+                _ => UART5_RDR,
+            };
+            if next.peripheral != source {
                 return Err(RegisterError::Configuration);
             }
             // RM0468 §17.4.4 forbids sharing a nonzero request while both streams run.
@@ -312,12 +344,14 @@ impl Dma1 {
     }
 
     // RM0468 §15.3.6. Replace only on strictly higher priority.
-    fn select(&mut self, rx: bool, tx: bool) -> Option<&mut Stream> {
+    fn select(&mut self, requests: &Requests) -> Option<&mut Stream> {
         let mut best = None;
         let mut priority = 0;
         for (i, s) in self.streams.iter().enumerate() {
-            let pending = (rx && s.route() == USART3_RX) || (tx && s.route() == USART3_TX);
-            if pending && s.remaining != 0 && (best.is_none() || s.control & PL > priority) {
+            if requests.pending(s.route())
+                && s.remaining != 0
+                && (best.is_none() || s.control & PL > priority)
+            {
                 best = Some(i);
                 priority = s.control & PL;
             }
@@ -341,14 +375,36 @@ impl Dma1 {
         read: impl FnOnce(u32) -> Option<u8>,
         write: impl FnOnce(u32, u8) -> bool,
     ) -> Option<DmaBeat> {
-        let s = self.select(rx.is_some(), tx)?;
-        if s.control & M2P == 0 {
-            s.finish(write(s.address(), rx?));
-            Some(DmaBeat::Receive)
-        } else {
+        let requests = Requests {
+            usart3_rx: rx,
+            usart3_tx: tx,
+            uart5_rx: None,
+        };
+        match self.arbitrate(requests, read, write)? {
+            Winner::Usart3(beat) => Some(beat),
+            Winner::Uart5Receive => None,
+        }
+    }
+
+    pub(super) fn arbitrate(
+        &mut self,
+        requests: Requests,
+        read: impl FnOnce(u32) -> Option<u8>,
+        write: impl FnOnce(u32, u8) -> bool,
+    ) -> Option<Winner> {
+        let s = self.select(&requests)?;
+        if s.route() == USART3_TX {
             let byte = read(s.address());
             s.finish(byte.is_some());
-            Some(byte.map_or(DmaBeat::ReadError, DmaBeat::Transmit))
+            let beat = byte.map_or(DmaBeat::ReadError, DmaBeat::Transmit);
+            return Some(Winner::Usart3(beat));
         }
+        let (byte, winner) = if s.route() == UART5_RX {
+            (requests.uart5_rx?, Winner::Uart5Receive)
+        } else {
+            (requests.usart3_rx?, Winner::Usart3(DmaBeat::Receive))
+        };
+        s.finish(write(s.address(), byte));
+        Some(winner)
     }
 }

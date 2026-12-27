@@ -1,4 +1,4 @@
-# STM32H723 DMA1 and USART3
+# STM32H723 DMA1 with USART3 and UART5
 
 [`Dma1`](../crates/plimsoll/src/stm32h723/dma.rs) models eight direct-mode streams with
 DMA flow control and single-byte transfers. `Dma1Stream0` remains an alias. Its
@@ -8,9 +8,9 @@ The caller supplies clocks, memory and explicit grants.
 
 ## Requests and grants
 
-Call `grant_usart3_dma(read, write)` once per bus opportunity. The largest PL wins.
+Call `grant_dma(read, write)` once per bus opportunity. The largest PL wins.
 The lower stream number wins a tie ([RM0468 Rev 3 §15.3.6][dma]). The call returns false
-when neither request is eligible. A granted beat invokes exactly one memory callback.
+when no request is eligible. Requests from both ports compete. A granted beat invokes exactly one memory callback.
 
 - Request 45 needs DMAR and a queued RX character. DIR = 00 reads USART3_RDR at
   0x40004824. The write callback takes an absolute address and byte.
@@ -18,7 +18,8 @@ when neither request is eligible. A granted beat invokes exactly one memory call
   the absolute address supplied to the read callback and writes USART3_TDR at 0x40004828.
   A full FIFO stalls the stream. DMA completion can precede USART TC by many frames.
   See [§§53.5.19, 53.8.4, 53.8.9, 53.8.12–13][usart].
-- `service_usart3_dma` offers only RX. `usart3_rx` bypasses the receiver entirely and supplies
+- Request 65 needs DMAR and a queued UART5 character. DIR = 00 reads UART5_RDR at 0x40005024.
+- `service_usart3_dma` and `service_uart5_dma` offer only that port's RX. `usart3_rx` bypasses the receiver entirely and supplies
   the request and character directly. Use the arbitrated call for competing requests.
 
 **Atomic grant assumption.** Direct mode preloads one TX item ([§15.3.14][dma]).
@@ -40,7 +41,7 @@ or 22 bits respectively ([§§15.5.1–10][flags]). IRQs in stream order are
 
 | Address | Register | Supported behavior |
 |---|---|---|
-| 0x40020800 | DMAMUX1_C0CR | 45 selects USART3 RX and 46 selects TX. Zero disconnects the stream. EGE can be set with NBREQ and SE at zero. |
+| 0x40020800 | DMAMUX1_C0CR | 45 selects USART3 RX, 46 selects USART3 TX and 65 selects UART5 RX. Zero disconnects the stream. EGE can be set with NBREQ and SE at zero. |
 | 0x40020000 | DMA1_LISR | Read the sticky stream 0 event flags. |
 | 0x40020008 | DMA1_LIFCR | Write ones to clear individual flags. The full stream mask is 0x3D. |
 | 0x40020010 | DMA1_S0CR | EN, interrupt enables, DIR, MINC, CIRC, priority and TRBUFF. |
@@ -51,7 +52,7 @@ or 22 bits respectively ([§§15.5.1–10][flags]). IRQs in stream order are
 
 [Tables 98 and 118][mux] give the request and channel mappings. A disconnected
 stream may be enabled. Reject two active routes to the same nonzero request and
-reject a route inconsistent with DIR. EGE has no connected consumer (§§17.4.4 and 17.6.1).
+reject a route inconsistent with PAR. EGE has no connected consumer (§§17.4.4 and 17.6.1).
 
 A four-byte reception can start with request 45, PAR 0x40004824, M0AR 0x30000000,
 NDTR 4 and CR 0x0010041D. This selects memory increment and interrupts on transfer

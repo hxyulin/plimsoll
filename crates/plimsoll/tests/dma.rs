@@ -1,7 +1,7 @@
 //! RM0468 Rev 3 Table 7, Table 118, §§15.3.4, 15.3.9–10, 15.3.14–16,
 //! 15.3.19–20, 15.4–5, 17.3.2, 17.4.4, 17.6.1 and 53.8.12.
 
-use plimsoll::stm32h723::{Dma1Stream0, RegisterError};
+use plimsoll::stm32h723::{Dma1Stream0, Interrupts, RegisterError, RxEvent};
 
 fn word(dma: &Dma1Stream0, address: u32) -> u32 {
     let mut bytes = [0; 4];
@@ -342,7 +342,7 @@ fn priority_then_stream_number_selects_one_request_per_grant() {
         let mut rx = None;
         let mut tx = None;
         assert!(
-            io.grant_usart3_dma(
+            io.grant_dma(
                 |addr| {
                     tx = Some(addr);
                     Some(9)
@@ -363,13 +363,13 @@ fn priority_then_stream_number_selects_one_request_per_grant() {
 fn tx_waits_for_dmat_and_space_and_a_failed_read_never_reaches_tdr() {
     let mut io = duplex(0);
     assert!(
-        !io.grant_usart3_dma(|_| unreachable!(), |_, _| unreachable!())
+        !io.grant_dma(|_| unreachable!(), |_, _| unreachable!())
             .unwrap()
     );
     io.write(0x4000_4808, &0x80_u32.to_le_bytes()).unwrap();
     for i in 0..17 {
         assert!(
-            io.grant_usart3_dma(
+            io.grant_dma(
                 |a| {
                     assert_eq!(a, 0x3000_0100 + i);
                     Some(1)
@@ -380,12 +380,12 @@ fn tx_waits_for_dmat_and_space_and_a_failed_read_never_reaches_tdr() {
         );
     }
     assert!(
-        !io.grant_usart3_dma(|_| unreachable!(), |_, _| unreachable!())
+        !io.grant_dma(|_| unreachable!(), |_, _| unreachable!())
             .unwrap()
     );
     io.advance_usart3_tx(160).unwrap();
     assert!(
-        io.grant_usart3_dma(
+        io.grant_dma(
             |a| {
                 assert_eq!(a, 0x3000_0111);
                 None
@@ -400,4 +400,65 @@ fn tx_waits_for_dmat_and_space_and_a_failed_read_never_reaches_tdr() {
     assert_eq!(u32::from_le_bytes(buf), 0x18 << 22);
     io.read(0x4000_481c, &mut buf).unwrap();
     assert_ne!(u32::from_le_bytes(buf) & 64, 0);
+}
+
+#[test]
+fn software_priority_decides_between_the_two_serial_ports() {
+    // RM0468 Rev 3 §15.3.6. USART3 RX on stream 0, UART5 RX on stream 5.
+    for (stream0, stream5, first) in [(0, 0, 3), (0, 1, 5), (1, 0, 3), (3, 3, 3), (2, 3, 5)] {
+        let mut io = Interrupts::default();
+        for (port, stream, request, priority) in
+            [(0x4000_4800, 0, 45, stream0), (0x4000_5000, 5, 65, stream5)]
+        {
+            let base = 0x4002_0010 + 24 * stream;
+            for (address, value) in [
+                (port + 0xc, 64),
+                (port + 8, 0x40),
+                (port, 0x2000_0005),
+                (0x4002_0800 + 4 * stream, request),
+                (base + 4, 2),
+                (base + 8, port + 0x24),
+                (base + 12, 0x3000_0000 + 8 * stream),
+                (base, 0x0010_0411 | (priority << 16)),
+            ] {
+                io.write(address, &u32::to_le_bytes(value)).unwrap();
+            }
+        }
+        io.usart3_input(RxEvent::Byte(3)).unwrap();
+        io.uart5_input(RxEvent::Byte(5)).unwrap();
+        let mut order = Vec::new();
+        for _ in 0..2 {
+            let granted = io.grant_dma(
+                |_| unreachable!(),
+                |address, byte| {
+                    let stream = if byte == 3 { 0 } else { 5 };
+                    assert_eq!(address, 0x3000_0000 + 8 * stream);
+                    order.push(byte);
+                    true
+                },
+            );
+            assert!(granted.unwrap());
+        }
+        assert!(
+            !io.grant_dma(|_| unreachable!(), |_, _| unreachable!())
+                .unwrap()
+        );
+        assert_eq!(order, [first, 8 - first]);
+    }
+}
+
+#[test]
+fn a_stream_cannot_run_with_another_ports_data_register() {
+    for (request, address) in [(45, 0x4000_5024_u32), (65, 0x4000_4824)] {
+        let mut dma = Dma1Stream0::default();
+        set(&mut dma, 0x4002_0800, request);
+        set(&mut dma, 0x4002_0014, 2);
+        set(&mut dma, 0x4002_0018, address);
+        let before = dma;
+        assert_eq!(
+            dma.write(0x4002_0010, &0x0010_0401_u32.to_le_bytes()),
+            Err(RegisterError::Configuration)
+        );
+        assert_eq!(dma, before);
+    }
 }

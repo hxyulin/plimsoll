@@ -3,6 +3,8 @@ use keel_thumb_interp::{Bus, Cpu, Fault};
 use plimsoll::stm32h723::{Exception, Gpiod, Interrupts, RegisterError, RxEvent};
 use std::collections::BTreeMap;
 
+mod dbus;
+
 const FLASH: u32 = 0x0800_0000;
 const DTCM: u32 = 0x2000_0000;
 const STACK_TOP: u32 = DTCM + 0x8000;
@@ -35,6 +37,7 @@ enum Case {
     IdleDuringSetup,
     EarlyCompletion,
     Duplex,
+    Dbus,
 }
 
 // Startup fixture only. The power and oscillator ready flags settle between transactions.
@@ -65,7 +68,7 @@ fn startup() -> BTreeMap<u32, u32> {
 struct Board<'a> {
     flash: &'a [u8],
     dtcm: [u8; 0x8000],
-    sram: [u8; 17],
+    sram: Vec<u8>,
     clocks: BTreeMap<u32, u32>,
     port: Gpiod,
     io: Interrupts,
@@ -132,7 +135,7 @@ impl Bus for Board<'_> {
             };
         } else if (0x5802_0c00..0x5802_1000).contains(&addr) {
             self.port.write(addr, src).unwrap();
-        } else if addr == ICR && word(src) & !0xff != 0 {
+        } else if matches!(addr, ICR | 0x4000_5020) && word(src) & !0xff != 0 {
             // §53.8.11: ISR bits 31:21 are reserved in ICR. Preserve the strict
             // rejection separately. Subsequent experiments assume those writes have no effect.
             assert_eq!(self.io.write(addr, src), Err(RegisterError::Configuration));
@@ -153,7 +156,7 @@ impl Bus for Board<'_> {
             self.io
                 .write(addr, src)
                 .unwrap_or_else(|e| panic!("{addr:#x} {src:02x?}: {e}"));
-            if addr == CR3 && word(src) & 64 != 0 {
+            if matches!(addr, CR3 | 0x4000_5008) && word(src) & 64 != 0 {
                 self.checkpoint = Some(Case::BeforeCheck);
             }
         }
@@ -167,7 +170,7 @@ impl<'a> Board<'a> {
             flash,
             case,
             dtcm: [0; 0x8000],
-            sram: [0xcc; 17],
+            sram: vec![0xcc; if case == Case::Dbus { 37 } else { 17 }],
             clocks: startup(),
             port: Gpiod::default(),
             io: Interrupts::default(),
@@ -193,7 +196,7 @@ impl<'a> Board<'a> {
     fn step(&mut self, cpu: &mut Cpu) -> Result<Option<u8>, Fault> {
         let mask = cpu.interrupts_masked();
         if let Some((source, slot)) = self.io.select(mask) {
-            let Exception::External(irq @ (DMA | TX_DMA | USART)) = source else {
+            let Exception::External(irq @ (DMA | TX_DMA | 16 | USART | 53)) = source else {
                 panic!("{source:?}")
             };
             let handler = self.reg(slot);
@@ -242,7 +245,7 @@ impl<'a> Board<'a> {
     fn beat(&mut self) -> bool {
         let memory = &mut self.sram;
         self.io
-            .grant_usart3_dma(
+            .grant_dma(
                 |_| unreachable!("RX wins ties on stream 0"),
                 |addr, b| {
                     let offset = addr.checked_sub(SRAM).unwrap() as usize;
@@ -847,7 +850,7 @@ impl Board<'_> {
         let mut accessed = false;
         let granted = self
             .io
-            .grant_usart3_dma(
+            .grant_dma(
                 |a| {
                     assert_eq!(a, SRAM + 8 + index as u32);
                     accessed = true;

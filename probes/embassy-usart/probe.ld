@@ -5,10 +5,12 @@ SECTIONS {
         LONG(probe | 1)
         /* RM0468 Rev 3 Table 140 */
         . = 0x08000000 + 27 * 4;
-        LONG(DMA1_STREAM0 | 1)
+        LONG(DEFINED(DMA1_STREAM0) ? (DMA1_STREAM0 | 1) : 0)
         LONG(DEFINED(DMA1_STREAM1) ? (DMA1_STREAM1 | 1) : 0)
-        . = 0x08000000 + 55 * 4;
-        LONG(USART3 | 1)
+        . = 0x08000000 + 32 * 4;
+        LONG(DEFINED(DMA1_STREAM5) ? (DMA1_STREAM5 | 1) : 0)
+        . = 0x08000000 + serial_vector * 4;
+        LONG(serial_handler | 1)
         /* Simulation metadata after the last vector. */
         . = 0x080003fc;
         LONG(SIZEOF(.bss))

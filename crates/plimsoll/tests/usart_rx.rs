@@ -287,3 +287,92 @@ fn fifo_interrupts_follow_each_threshold_as_queued_bytes_drain() {
         assert_eq!(io.select(false), Some((Exception::External(39), 0xdc)));
     }
 }
+
+// RM0468 Rev 3 Tables 7, 98, 140, 422 and §§53.5.6, 53.8.2–4, 53.8.9–11.
+fn dbus() -> Interrupts {
+    let mut io = receiver();
+    write(&mut io, 0x4000_500c, 640);
+    write(&mut io, 0x4000_5004, 0x2000);
+    write(&mut io, 0x4000_5008, 0x41);
+    write(&mut io, 0x4000_5000, 0x2000_1405);
+    io
+}
+
+#[test]
+fn uart5_checks_even_parity_and_only_the_first_stop_bit() {
+    let mut io = dbus();
+    write(&mut io, 0xe000_e104, 1 << 21);
+    for byte in 0..=255u16 {
+        let parity = (0..8).fold(0, |p, bit| p ^ ((byte >> bit) & 1));
+        let frame = (byte << 1) | (parity << 9) | 0x400;
+        io.uart5_input(RxEvent::Frame8E2(frame)).unwrap();
+        assert_eq!(word(&mut io, 0x4000_501c) & 0x23, 0x20);
+        assert_eq!(word(&mut io, 0x4000_5024), u32::from(byte));
+        io.uart5_input(RxEvent::Frame8E2(frame ^ 0x200)).unwrap();
+        assert_eq!(word(&mut io, 0x4000_501c) & 0x23, 1);
+        assert_eq!(io.select(false), None);
+        write(&mut io, 0x4000_5020, 1);
+    }
+    write(&mut io, 0x4000_5000, 0x2000_1505);
+    write(&mut io, 0x4000_5008, 64);
+    io.uart5_input(RxEvent::Frame8E2(0x800)).unwrap();
+    assert_eq!(word(&mut io, 0x4000_501c) & 3, 2);
+    assert_eq!(io.select(false), None);
+    io.uart5_input(RxEvent::Frame8E2(0xe00)).unwrap();
+    assert_eq!(io.select(false), Some((Exception::External(53), 0x114)));
+    write(&mut io, 0x4000_5020, 1);
+    assert_eq!(word(&mut io, 0x4000_501c) & 3, 2);
+}
+
+#[test]
+fn only_the_routed_receiver_supplies_dma() {
+    let mut io = dbus();
+    write(&mut io, 0x4000_4808, 64);
+    write(&mut io, 0x4002_0018, 0x4000_5024);
+    write(&mut io, 0x4002_001c, 0x3000_0000);
+    write(&mut io, 0x4002_0014, 2);
+    write(&mut io, 0x4002_0800, 65);
+    write(&mut io, 0x4002_0010, 0x0010_0415);
+    io.usart3_input(RxEvent::Byte(7)).unwrap();
+    assert!(!io.service_usart3_dma(|_, _| panic!()).unwrap());
+    io.uart5_input(RxEvent::Frame8E2(0xe00)).unwrap();
+    assert!(!io.service_uart5_dma(|_, _| panic!()).unwrap());
+    io.uart5_input(RxEvent::Frame8E2(0xf00)).unwrap();
+    assert!(
+        io.service_uart5_dma(|addr, byte| {
+            assert_eq!((addr, byte), (0x3000_0000, 128));
+            true
+        })
+        .unwrap()
+    );
+    assert_eq!(word(&mut io, 0x4002_0014), 1);
+    assert_eq!(word(&mut io, 0x4000_4824), 7);
+    assert_eq!(word(&mut io, 0x4000_501c) & 0x20, 0);
+}
+
+#[test]
+fn unsupported_uart5_formats_leave_the_receiver_unchanged() {
+    let mut io = Interrupts::default();
+    write(&mut io, 0x4000_500c, 640);
+    let before = io.clone();
+    assert!(
+        io.write(0x4000_5000, &0x2000_000du32.to_le_bytes())
+            .is_err()
+    );
+    assert_eq!(io, before);
+    write(&mut io, 0x4000_5004, 0x2000);
+    let before = io.clone();
+    for cr1 in [0x2000_0405u32, 0x2000_1005, 0x2000_1605] {
+        assert!(io.write(0x4000_5000, &cr1.to_le_bytes()).is_err());
+        assert_eq!(io, before);
+    }
+    let mut io = dbus();
+    let before = io.clone();
+    for bits in [0xc01, 0x1c00] {
+        assert_eq!(
+            io.uart5_input(RxEvent::Frame8E2(bits)),
+            Err(RegisterError::Configuration)
+        );
+        assert_eq!(io, before);
+    }
+}

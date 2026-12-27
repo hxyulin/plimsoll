@@ -1,4 +1,4 @@
-# Embassy USART3 and DMA replay
+# Embassy USART3, UART5 and DMA replay
 
 Run `KEEL=/path/to/keel just embassy-usart` from the repository root with the pinned
 Rust toolchain, the `thumbv7em-none-eabihf` target, shasum and [Keel with MOV to PC][keel].
@@ -12,7 +12,7 @@ initialization and contains test breakpoints. Never flash it.
 checks the outcomes below, including the specific panic and stalled task. A change to any of
 those behaviors warrants review. The driver and its interrupt handlers are unmodified.
 
-## Observations
+## USART3 observations
 
 - Strict register checking rejects the first write of status bits 27, 23 and 22 into
   USART_ICR. [Embassy copies ISR into ICR][clear]. TXFT, TXFE and REACK occupy positions
@@ -39,6 +39,67 @@ those behaviors warrants review. The driver and its interrupt handlers are unmod
 
 - An idle gap that ends between the DMAR readback and the idle setup is cleared unseen. The
   first byte of one message and the first byte of the next come back as one two-byte read.
+
+## UART5 DBUS
+
+The same command builds the [receiver](receiver.rs) with the `dbus` feature and runs
+[these schedules](dbus.rs). They use Fleet revision `85c8d83` as the reference for PD2 AF8,
+100 kbaud 8E2 after the board inverter, and the gimbal receiver's 36-byte read and 18-byte
+length check. A marker records each length decision or UART error. The host checks the
+actual bytes. The guest omits parsing, logging, copying and the production executor.
+The DMA buffer is in D2 SRAM1. Reception uses Fleet's DMA1 stream 5 with request 65
+([RM0468 Rev 3 Tables 98 and 118][rm], [DS13313 Rev 5 Table 8][ds]).
+
+**Both races reproduced with immediate IRQ delivery. Neither permanently stopped reception
+with continuing periodic traffic.** Fork after each instruction from the DMAR store (offset
+zero) through the first Pending marker. Repeat after one clean message. Each fork gets a
+single bad first stop bit (`0x800`) or a complete packet followed by IDLE while the CPU is
+paused. Startup allows 32,768 steps. Each subsequent wait for a marker allows 4,096 steps.
+
+| rustc 1.100.1 | First read / rearm boundaries | FE missed | IDLE missed | Next PC at offset 0 / CR3 readback complete / ISR read complete |
+|---|---:|---|---|---|
+| `s` | 137 / 119 | 1–2 | 0–2 | 0x080014fa / 0x080014fe / 0x08001504 |
+| `3` | 112 / 106 | 1 | 0–1 | 0x0800195e / 0x08001962 / 0x08001966 |
+
+The [handler][irq] sees FE and disables DMAR and EIE. If the [task][arm] has already
+read CR3 but has yet to read ISR, it uses the old DMAR value and clears FE during idle
+setup. IDLEIE comes back on. No framing error reaches the caller. At offset zero the task
+sees DMAR clear and reports Framing. After the ISR load it preserves FE for the first poll.
+A missed IDLE needs only the ISR load to be outstanding.
+
+- With no further good characters, the read stays pending. Silence alone did not rearm
+  IDLE in the model. With 1–17 good bytes left in a damaged packet, the gap wakes the
+  task with length zero. Two software RDR reads discard up to two bytes. Immediate DMA
+  on rearm takes the remaining 0–15 bytes. With 1–2 bytes left the next good packet
+  passes. With 3–17 left one more good packet fails the length check (19–33 bytes).
+  The following packet passes.
+- With an isolated FE followed by a full good packet, byte 18 overruns the FIFO.
+  IDLE wakes the task with Overrun. Fifteen old bytes prefix the next packet. The
+  receiver rejects 33 bytes and accepts the third good packet.
+- With missed IDLE, DMA completes on byte 36. Both packets are rejected together.
+  Rearming before the second gap also yields a zero-length read. Packet three passes.
+
+These outcomes assume immediate DMA grants, including for queued bytes on rearm, and
+the [FIFO error assumptions](../../docs/usart-rx.md) from §§53.5.4–6, 53.8.4 and 53.8.9.
+The probe masks reserved ICR bits as in the USART3 replay.
+
+**Timing.** A character takes 120 µs. A packet takes 2.16 ms every roughly 14 ms.
+Assume one more character time for IDLE. That leaves about 11.72 ms to rearm before the
+next start. The full merge schedule pauses the CPU for about 2.28 ms while DMA runs.
+Even a final byte followed by IDLE needs about 120 µs after receipt. At Fleet's assumed
+520 MHz that interval is 62,400 cycles. At the fixture's 64 MHz it is 7,680 cycles.
+Neither fits an uninterrupted one- or two-instruction window at ordinary memory latency.
+An already arriving bad character can finish at any phase during startup or late rearm.
+For the FE stall, IRQ entry must also win the race with the ISR load. Keel supplies
+instruction ordering only. There is no measurement of preemption, IRQ latency or incidence
+on a board. Prompt rearm during regular quiet gaps avoids both schedules.
+
+**Fleet-side mitigation.** Bound the read with an independent deadline and drop the future
+on expiry. The guest uses a host deadline byte to exercise cancellation without a timer
+driver. In a known quiet gap, after any queued bytes entered DMA, dropping and restarting
+the read preserved the next packet in every failing schedule. This discards partial data.
+A deadline based on the last good packet plus one period and a jitter margin needs a
+measured margin. An arbitrary timeout can cut a packet and cannot restore lost data.
 
 ## Full duplex
 

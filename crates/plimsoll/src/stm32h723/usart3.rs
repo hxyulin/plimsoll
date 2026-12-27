@@ -2,15 +2,15 @@
 
 use super::{RegisterError, usart::frame_high};
 
-const CR1: u32 = 0x4000_4800;
-const CR2: u32 = 0x4000_4804;
-const CR3: u32 = 0x4000_4808;
-const BRR: u32 = 0x4000_480c;
-const ISR: u32 = 0x4000_481c;
-const ICR: u32 = 0x4000_4820;
-const RDR: u32 = 0x4000_4824;
-const TDR: u32 = 0x4000_4828;
-const PRESC: u32 = 0x4000_482c;
+const CR1: u32 = 0x00;
+const CR2: u32 = 0x04;
+const CR3: u32 = 0x08;
+const BRR: u32 = 0x0c;
+const ISR: u32 = 0x1c;
+const ICR: u32 = 0x20;
+const RDR: u32 = 0x24;
+const TDR: u32 = 0x28;
+const PRESC: u32 = 0x2c;
 
 const UE: u32 = 1;
 const RE: u32 = 1 << 2;
@@ -19,6 +19,12 @@ const IDLEIE: u32 = 1 << 4;
 const RXFNEIE: u32 = 1 << 5;
 const TCIE: u32 = 1 << 6;
 const TXFNFIE: u32 = 1 << 7;
+const PEIE: u32 = 1 << 8;
+const PCE: u32 = 1 << 10;
+const M0: u32 = 1 << 12;
+const EVEN_8: u32 = M0 | PCE;
+const STOP2: u32 = 2 << 12;
+const PE: u32 = 1;
 const FIFOEN: u32 = 1 << 29;
 const TXFEIE: u32 = 1 << 30;
 const EIE: u32 = 1;
@@ -72,8 +78,10 @@ impl Queue {
 /// Completed line observations after receiver startup. The caller supplies frame timing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RxEvent {
-    /// One correctly sampled 8N1 character.
+    /// One good payload byte in the configured format.
     Byte(u8),
+    /// Twelve sampled bits, start at bit 0, parity at 9 and stops at 10 and 11.
+    Frame8E2(u16),
     /// A full idle frame following data.
     Idle,
     /// Bad stop bit in DMA reception with DDRE clear.
@@ -83,7 +91,8 @@ pub enum RxEvent {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Usart3 {
+pub(super) struct Serial<const BASE: u32> {
+    cr2: u32,
     cr1: u32,
     cr3: u32,
     divisor: u32,
@@ -96,7 +105,7 @@ pub(super) struct Usart3 {
     remaining_samples: u32,
 }
 
-impl Usart3 {
+impl<const BASE: u32> Serial<BASE> {
     fn rx_enabled(&self) -> bool {
         self.cr1 & (UE | RE) == UE | RE
     }
@@ -141,12 +150,14 @@ impl Usart3 {
     }
 
     pub(super) fn read(&mut self, addr: u32, dst: &mut [u8]) -> Result<(), RegisterError> {
+        let addr = addr - BASE;
         if dst.len() != 4 && !(addr == RDR && matches!(dst.len(), 1 | 2)) {
             return Err(RegisterError::Access);
         }
         let word = match addr {
             CR1 => self.cr1,
-            CR2 | PRESC => 0,
+            CR2 => self.cr2,
+            PRESC => 0,
             CR3 => self.cr3,
             BRR => self.divisor,
             ISR => self.status(),
@@ -159,27 +170,35 @@ impl Usart3 {
     }
 
     pub(super) fn write(&mut self, addr: u32, src: &[u8]) -> Result<(), RegisterError> {
+        let addr = addr - BASE;
         if addr == TDR {
             return self.transmit(src);
         }
         let value = u32::from_le_bytes(src.try_into().map_err(|_| RegisterError::Access)?);
         match addr {
             CR1 => {
-                let interrupts = IDLEIE | RXFNEIE | TCIE | TXFNFIE | TXFEIE;
-                if value & !(FIFOEN | RE | TE | UE | interrupts) != 0
+                let interrupts = PEIE | IDLEIE | RXFNEIE | TCIE | TXFNFIE | TXFEIE;
+                if (BASE == 0x4000_5000 && value & TE != 0)
+                    || value & !(M0 | PCE | FIFOEN | RE | TE | UE | interrupts) != 0
+                    || (value & UE != 0
+                        && !matches!(
+                            (value & (M0 | PCE), self.cr2, value & TE),
+                            (0, 0, _) | (EVEN_8, STOP2, 0)
+                        ))
                     || (value & UE != 0
                         && (value & FIFOEN == 0 || value & (RE | TE) == 0 || self.divisor < 16))
                 {
                     return Err(RegisterError::Configuration);
                 }
                 if self.cr1 & UE != 0
-                    && ((self.cr1 ^ value) & FIFOEN != 0
+                    && ((self.cr1 ^ value) & (FIFOEN | M0 | PCE) != 0
                         || (value & UE != 0 && (self.cr1 ^ value) & (RE | TE) != 0))
                 {
                     return Err(RegisterError::State);
                 }
                 if value & UE == 0 {
                     *self = Self {
+                        cr2: self.cr2,
                         cr3: self.cr3,
                         divisor: self.divisor,
                         ..Self::default()
@@ -188,7 +207,8 @@ impl Usart3 {
                 self.cr1 = value;
             }
             CR2 | BRR | PRESC if self.cr1 & UE != 0 => return Err(RegisterError::State),
-            CR2 | PRESC if value == 0 => {}
+            CR2 if matches!(value, 0 | STOP2) => self.cr2 = value,
+            PRESC if value == 0 => {}
             BRR if value <= 0xffff => self.divisor = value,
             CR3 if value & !(DMAT | DMAR | EIE | TXFTIE) == 0 => self.cr3 = value,
             // ICR bit 5 clears TXFE, independently of ISR bit 5 (RXFNE).
@@ -251,10 +271,21 @@ impl Usart3 {
             return Err(RegisterError::State);
         }
         match event {
-            RxEvent::Byte(_) if self.rx.len == CAPACITY => self.flags |= ORE,
-            RxEvent::Byte(byte) => {
-                self.rx.push(byte);
-                self.idle_armed = true;
+            RxEvent::Byte(byte) => self.receive(byte),
+            RxEvent::Frame8E2(bits) => {
+                if self.cr2 != STOP2 || bits & !0xffe != 0 {
+                    return Err(RegisterError::Configuration);
+                }
+                // RM0468 §§53.5.6, 53.5.12. Only the first stop bit participates in FE.
+                let parity = (bits & 0x3fe).count_ones() % 2;
+                let errors = (parity * PE) | (u32::from(bits & 0x400 == 0) * FE);
+                if errors == 0 {
+                    self.receive((bits >> 1) as u8);
+                } else if self.cr3 & DMAR == 0 {
+                    return Err(RegisterError::State);
+                } else {
+                    self.flags |= errors;
+                }
             }
             RxEvent::Idle => {
                 if self.idle_armed {
@@ -272,9 +303,19 @@ impl Usart3 {
         Ok(())
     }
 
+    fn receive(&mut self, byte: u8) {
+        if self.rx.len == CAPACITY {
+            self.flags |= ORE;
+        } else {
+            self.rx.push(byte);
+            self.idle_armed = true;
+        }
+    }
+
     pub(super) fn irq_asserted(&self) -> bool {
         let status = self.status();
         self.cr1 & status & (IDLEIE | RXFNEIE | TCIE | TXFNFIE) != 0
+            || (self.cr1 & PEIE != 0 && self.flags & PE != 0)
             || (self.cr1 & RXFNEIE != 0 && self.flags & ORE != 0)
             || (self.cr1 & TXFEIE != 0 && status & TXFE != 0)
             || (self.cr3 & TXFTIE != 0 && status & TXFT != 0)

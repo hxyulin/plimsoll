@@ -15,6 +15,7 @@ bench = false
 [features]
 duplex = []
 tx-dma = ["duplex"]
+dbus = []
 
 [dependencies]
 cortex-m = { version = "=0.7.10", features = ["critical-section-single-core"] }
