@@ -10,7 +10,7 @@ const VTOR: u32 = 0xe000_ed08;
 const USART3_IRQ: u16 = 39;
 const DMA1_STREAM0_IRQ: u16 = 11;
 
-/// A privileged interrupt subsystem with SysTick, PendSV, USART3 and DMA1 stream 0.
+/// A privileged interrupt subsystem with SysTick, PendSV, USART3, DMA1 stream 0 and FDCAN1.
 /// VTOR starts at the reset alias (zero). The caller maps the vector table
 /// and supplies clock edges and USART3 requests at observable bus boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl Interrupts {
         }
     }
 
-    /// Write one absolute MMIO address. Changes to DMA or USART flags and enables
+    /// Write one absolute MMIO address. Changes to peripheral flags and enables
     /// immediately change the sampled interrupt line.
     ///
     /// # Errors

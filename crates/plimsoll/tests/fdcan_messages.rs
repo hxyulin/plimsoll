@@ -109,6 +109,10 @@ fn bus_off_retains_the_head_and_reading_the_error_log_consumes_only_the_log() {
     d.observe_bits(Recessive, 110);
     assert_eq!(d.read32(0x4000_a040).unwrap() >> 8, 10);
     d.observe_bits(Recessive, 1309);
+    // The extra hold bit gates only the transmitter.
+    let mut receiver = d.clone();
+    receiver.arbitrate(Some(&classic(42))).unwrap();
+    assert_eq!(receiver.read32(0x4000_a0a4).unwrap() & 127, 1);
     assert_eq!(d.arbitrate(None).unwrap(), None);
     assert_eq!(d.read32(0x4000_a040).unwrap(), 0);
     assert_eq!(d.read32(0x4000_a050).unwrap(), 0x0b80_0000);
@@ -191,4 +195,41 @@ fn rejected_accesses_and_gaps_are_atomic_and_cce_purges_the_fifo() {
     d.write32(0x4000_a018, 3).unwrap();
     assert_eq!(d.read32(0x4000_a0cc).unwrap(), 0);
     assert_eq!(d.read32(0x4000_a0c0).unwrap(), 0x0200_0300);
+}
+
+#[test]
+fn successful_retries_clear_passive_and_warning_and_the_log_saturates_across_recoveries() {
+    let mut d = configured();
+    queue(&mut d);
+    for _ in 0..16 {
+        d.tx_bit_error().unwrap();
+    }
+    d.write32(0x4000_a050, 0x0980_0000).unwrap();
+    for i in 0..33 {
+        assert!(d.arbitrate(None).unwrap().is_some());
+        assert_eq!(d.read32(0x4000_a040).unwrap() & 255, 127 - i);
+        let state = if i < 32 { 0x40 } else { 0 };
+        assert_eq!(d.read32(0x4000_a044).unwrap() & 0x67, state);
+        if i == 0 {
+            assert_eq!(d.read32(0x4000_a050).unwrap(), 1 << 23);
+        }
+        d.write32(0x4000_a0d0, 1 << (i % 2)).unwrap();
+    }
+    assert_eq!(d.read32(0x4000_a050).unwrap(), 3 << 23);
+
+    let mut d = configured();
+    queue(&mut d);
+    for i in 1..=256 {
+        d.tx_bit_error().unwrap();
+        if i == 255 {
+            assert_eq!(d.read32(0x4000_a050).unwrap() & (1 << 22), 0);
+        }
+        if i % 32 == 0 {
+            d.write32(0x4000_a018, 0).unwrap();
+            d.observe_bits(Recessive, 1420);
+        }
+    }
+    assert_ne!(d.read32(0x4000_a050).unwrap() & (1 << 22), 0);
+    assert_eq!(d.read32(0x4000_a040).unwrap(), 255 << 16);
+    assert_eq!(d.read32(0x4000_a040).unwrap(), 0);
 }

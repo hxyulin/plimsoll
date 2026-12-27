@@ -41,6 +41,8 @@ const TXEFC: usize = 0xf0 / 4;
 
 const TC: u32 = 1 << 9;
 const ELO: u32 = 1 << 22;
+const FDOE: u32 = 1 << 8;
+const BRSE: u32 = 1 << 9;
 const FDF: u32 = 1 << 21;
 const BRS: u32 = 1 << 20;
 const LENGTHS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
@@ -88,6 +90,7 @@ impl Fifo {
         Some(count)
     }
 }
+
 fn element(config: u32, esc: u32, index: u32) -> core::ops::Range<usize> {
     let stride = 8 + [8, 12, 16, 20, 24, 32, 48, 64][(esc & 7) as usize];
     let start = (config & 0xfffc) as usize + index as usize * stride;
@@ -141,6 +144,7 @@ impl Fdcan1 {
     fn tx_size(&self) -> u32 {
         self.regs[TXBC] >> 24
     }
+
     fn rx_size(&self, n: usize) -> u32 {
         (self.regs[[RXF0C, RXF1C][n]] >> 16) & 127
     }
@@ -291,11 +295,11 @@ impl Fdcan1 {
     /// Supply nominal samples for integration, timestamp ticks and bus-off recovery.
     pub fn observe_bits(&mut self, level: CanLevel, bits: u32) {
         if self.regs[TSCC] == 1 && !self.recovery.init() {
-            let time = self.regs[TSCV].saturating_add(bits);
+            let time = u64::from(self.regs[TSCV]) + u64::from(bits);
             if time > 65535 {
                 self.recovery.flags |= 1 << 16;
             }
-            self.regs[TSCV] = self.regs[TSCV].wrapping_add(bits) & 65535;
+            self.regs[TSCV] = time as u32 & 65535;
         }
         let recovering = self.recovery.phase == Phase::Recovering;
         self.recovery.observe_bits(level, bits);
@@ -358,8 +362,8 @@ impl Fdcan1 {
         if id & (3 << 29) != 0 || header & (1 << 23) != 0 {
             return Err(Configuration);
         }
-        let fd = header & FDF != 0 && self.regs[CCCR] & 256 != 0;
-        let brs = fd && header & BRS != 0 && self.regs[CCCR] & 512 != 0;
+        let fd = header & FDF != 0 && self.regs[CCCR] & FDOE != 0;
+        let brs = fd && header & BRS != 0 && self.regs[CCCR] & BRSE != 0;
         let dlc = ((header >> 16) & 15) as usize;
         let len = if fd { LENGTHS[dlc] } else { dlc.min(8) };
         let mut data = bytes[8..].to_vec();
@@ -391,13 +395,13 @@ impl Fdcan1 {
     ) -> Result<Option<CanFrame>, RegisterError> {
         let local = self.pending()?;
         if let Some(other) = peer {
-            if self.recovery.tx_inhibited() {
+            if !matches!(self.recovery.phase, Phase::Idle | Phase::Hold) {
                 return Err(State);
             }
             if other.id > 2047
                 || !LENGTHS.contains(&other.data.len())
                 || (!other.fd && (other.brs || other.data.len() > 8))
-                || (other.fd && self.regs[CCCR] & 256 == 0)
+                || (other.fd && self.regs[CCCR] & FDOE == 0)
             {
                 return Err(Configuration);
             }
