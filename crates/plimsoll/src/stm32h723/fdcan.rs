@@ -203,3 +203,7 @@ impl FdcanRecovery {
         }
     }
 }
+
+#[path = "fdcan_messages.rs"]
+mod messages;
+pub use messages::{CanFrame, Fdcan1};

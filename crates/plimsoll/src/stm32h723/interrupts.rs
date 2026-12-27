@@ -1,7 +1,10 @@
 //! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
 //! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
 
-use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
+use super::{
+    CanFrame, CanLevel, Dma1Stream0, Exception, Fdcan1, Nvic, RegisterError, RxEvent, SysTick,
+    usart3::Usart3,
+};
 
 const VTOR: u32 = 0xe000_ed08;
 const USART3_IRQ: u16 = 39;
@@ -17,6 +20,7 @@ pub struct Interrupts {
     systick: SysTick,
     dma: Dma1Stream0,
     usart: Usart3,
+    fdcan: Fdcan1,
 }
 
 impl Interrupts {
@@ -28,6 +32,10 @@ impl Interrupts {
     /// Returns the addressed register's diagnostic for unsupported reads.
     pub fn read(&mut self, addr: u32, dst: &mut [u8]) -> Result<(), RegisterError> {
         match addr {
+            0x4000_a000..=0x4000_a3ff | 0x4000_ac00..=0x4000_d3ff if dst.len() == 4 => {
+                dst.copy_from_slice(&self.fdcan.read32(addr)?.to_le_bytes());
+                Ok(())
+            }
             VTOR if dst.len() == 4 => {
                 dst.copy_from_slice(&self.vtor.to_le_bytes());
                 Ok(())
@@ -50,6 +58,11 @@ impl Interrupts {
     /// Rejects unsupported operations and vector tables misaligned for this part.
     pub fn write(&mut self, addr: u32, src: &[u8]) -> Result<(), RegisterError> {
         match addr {
+            0x4000_a000..=0x4000_a3ff | 0x4000_ac00..=0x4000_d3ff => {
+                let value = u32::from_le_bytes(src.try_into().map_err(|_| RegisterError::Access)?);
+                self.fdcan.write32(addr, value)?;
+                self.sample_fdcan()
+            }
             VTOR => {
                 let value = u32::from_le_bytes(src.try_into().map_err(|_| RegisterError::Access)?);
                 // IRQ 162 requires 179 vector slots, rounded to 256 words (§2.4.4).
@@ -113,6 +126,43 @@ impl Interrupts {
     pub fn usart3_input(&mut self, event: RxEvent) -> Result<(), RegisterError> {
         self.usart.input(event)?;
         self.sample_usart()
+    }
+
+    fn sample_fdcan(&mut self) -> Result<(), RegisterError> {
+        let [it0, it1] = self.fdcan.lines();
+        self.nvic.set_level(19, it0)?;
+        self.nvic.set_level(21, it1)
+    }
+
+    /// Supply nominal FDCAN1 samples.
+    ///
+    /// # Errors
+    /// Propagates interrupt sampling failures.
+    pub fn fdcan1_bits(&mut self, level: CanLevel, bits: u32) -> Result<(), RegisterError> {
+        self.fdcan.observe_bits(level, bits);
+        self.sample_fdcan()
+    }
+
+    /// Resolve one FDCAN1 frame boundary. See [Fdcan1::arbitrate].
+    ///
+    /// # Errors
+    /// Propagates frame and interrupt diagnostics.
+    pub fn fdcan1_arbitrate(
+        &mut self,
+        peer: Option<&CanFrame>,
+    ) -> Result<Option<CanFrame>, RegisterError> {
+        let sent = self.fdcan.arbitrate(peer)?;
+        self.sample_fdcan()?;
+        Ok(sent)
+    }
+
+    /// Fail the next FDCAN1 attempt with a bit-zero error.
+    ///
+    /// # Errors
+    /// Requires an eligible frame. Propagates interrupt diagnostics.
+    pub fn fdcan1_tx_bit_error(&mut self) -> Result<(), RegisterError> {
+        self.fdcan.tx_bit_error()?;
+        self.sample_fdcan()
     }
 
     fn sample_usart(&mut self) -> Result<(), RegisterError> {

@@ -12,7 +12,7 @@ mod usart;
 mod usart3;
 
 pub use dma::Dma1Stream0;
-pub use fdcan::{CanLevel, FdcanRecovery};
+pub use fdcan::{CanFrame, CanLevel, Fdcan1, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
 pub use gpiod::{GpioDrive, Gpiod};
 pub use interrupts::Interrupts;
