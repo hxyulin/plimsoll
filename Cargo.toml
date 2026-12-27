@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/plimsoll"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+# Simulated time and address arithmetic must fail visibly in optimized runs too.
+[profile.release]
+overflow-checks = true

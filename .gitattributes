@@ -1,0 +1,6 @@
+* text=auto eol=lf
+Cargo.lock linguist-generated
+*.elf binary
+*.bin binary
+*.o binary
+*.pdf binary

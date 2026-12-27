@@ -1,0 +1,5 @@
+target/
+# Local captures, firmware builds and SDK checkouts.
+/out/
+/vendor/
+.DS_Store
