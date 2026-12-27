@@ -1,0 +1,125 @@
+//! STM32H723 RM0468 Rev 3 §§55.11–12. ES0491 Rev 9 §2.21.3 covers disabled TXP.
+use plimsoll::stm32h723::{
+    RegisterError::{Access, Configuration, State},
+    Spi,
+};
+
+#[test]
+fn every_divider_requires_eight_complete_sck_periods_after_start() {
+    for (mbr, clocks) in [16, 32, 64, 128, 256, 512, 1024, 2048]
+        .into_iter()
+        .enumerate()
+    {
+        let mut spi = Spi::new(u8::reverse_bits);
+        assert_eq!(spi.read32(8), Ok(0x70007));
+        assert_eq!(spi.read32(0x14), Ok(0x1002));
+        spi.write32(8, 0x70007 | (mbr as u32) << 28).unwrap();
+        spi.write32(12, 0x0340_0000).unwrap();
+        spi.write32(0, 1).unwrap();
+        spi.write8(0x20, 0x32).unwrap();
+        spi.advance_kernel_clocks(u32::MAX);
+        assert_eq!(spi.read8(0x30), Err(State));
+        spi.write32(0, 0x201).unwrap();
+        spi.advance_kernel_clocks(clocks - 1);
+        assert_eq!(spi.read32(0x14), Ok(2));
+        spi.advance_kernel_clocks(1);
+        assert_eq!(spi.read32(0x14), Ok(0x3007));
+        assert_eq!(spi.read8(0x30), Ok(0x4c));
+        assert_eq!(spi.read8(0x30), Err(State));
+        spi.write8(0x20, 42).unwrap();
+        spi.advance_kernel_clocks(clocks);
+        spi.write32(0, 0).unwrap();
+        assert_eq!(spi.read32(0x14), Ok(0x1002));
+    }
+}
+
+#[test]
+fn filling_a_finite_transfer_masks_tx_requests_before_the_last_frame_finishes() {
+    let mut spi = Spi::new(|b| b);
+    spi.write32(12, 1 << 22).unwrap();
+    spi.write32(4, 2).unwrap();
+    spi.write32(0x10, 0x1f).unwrap();
+    spi.write32(0, 0x201).unwrap();
+    spi.write8(0x20, 1).unwrap();
+    spi.write8(0x20, 2).unwrap();
+    assert_eq!(spi.write8(0x20, 3), Err(State));
+    assert_eq!(spi.read32(0x10), Ok(0x19));
+    spi.advance_kernel_clocks(31);
+    assert_eq!(spi.read32(0x14), Ok(0x12017));
+    spi.advance_kernel_clocks(1);
+    assert_eq!(spi.read32(0), Ok(1));
+    assert_eq!(spi.read32(0x14), Ok(0x501f));
+    spi.write32(0x18, 8).unwrap();
+    assert_eq!(spi.read32(0x14), Ok(0x4017));
+    spi.write32(0x18, 16).unwrap();
+    assert_eq!(spi.read8(0x30), Ok(1));
+    assert_eq!(spi.read8(0x30), Ok(2));
+    assert!(!spi.interrupt_pending());
+}
+
+#[test]
+fn the_sixteenth_byte_fills_the_fifo_and_overrun_preserves_earlier_frames() {
+    let mut spi = Spi::new(|b| b);
+    spi.write32(0x10, 2).unwrap();
+    assert!(spi.interrupt_pending());
+    spi.write32(12, 1 << 22).unwrap();
+    spi.write32(0, 0x201).unwrap();
+    for b in 0..16 {
+        spi.write8(0x20, b).unwrap();
+    }
+    assert_eq!(spi.write8(0x20, 16), Err(State));
+    assert!(!spi.interrupt_pending());
+    spi.advance_kernel_clocks(256);
+    spi.write8(0x20, 16).unwrap();
+    spi.advance_kernel_clocks(u32::MAX);
+    assert_eq!(spi.read32(0x14), Ok(0x9047));
+    spi.write32(0x18, 64).unwrap();
+    assert_eq!(spi.read32(0x14), Ok(0x9007));
+    for b in 0..16 {
+        assert_eq!(spi.read8(0x30), Ok(b));
+    }
+}
+
+#[test]
+fn bad_modes_widths_and_live_configuration_do_not_change_a_queued_byte() {
+    let mut spi = Spi::new(|b| b);
+    assert_eq!(spi.write32(8, 0x7000f), Err(Configuration));
+    assert_eq!(spi.write32(8, 7), Err(Configuration));
+    assert_eq!(spi.write32(12, 0), Err(Configuration));
+    assert_eq!(spi.write8(0x20, 4), Err(State));
+    spi.write32(12, 1 << 22).unwrap();
+    spi.write32(0, 0x201).unwrap();
+    spi.write8(0x20, 4).unwrap();
+    for offset in [4, 8, 12] {
+        assert_eq!(spi.write32(offset, 0), Err(State));
+    }
+    assert_eq!(spi.write32(0x20, 3), Err(Access));
+    assert_eq!(spi.read32(0x30), Err(Access));
+    assert_eq!(spi.write32(0x18, 2), Err(Configuration));
+    assert_eq!(spi.read32(1), Err(Access));
+    spi.advance_kernel_clocks(16);
+    assert_eq!(spi.read8(0x30), Ok(4));
+}
+
+#[test]
+fn the_peer_observes_complete_frames_only_and_disable_discards_partial_frames() {
+    let mut seen = Vec::new();
+    {
+        let mut spi = Spi::new(|byte| {
+            seen.push(byte);
+            0x73
+        });
+        spi.write32(8, 0x70027).unwrap();
+        spi.write32(12, 1 << 22).unwrap();
+        spi.write32(0, 0x201).unwrap();
+        spi.write8(0x20, 0x24).unwrap();
+        spi.advance_kernel_clocks(16);
+        assert_eq!(spi.read32(0x14), Ok(0x3002));
+        spi.write8(0x20, 0x25).unwrap();
+        spi.advance_kernel_clocks(15);
+        spi.write32(0, 0x200).unwrap();
+        spi.advance_kernel_clocks(u32::MAX);
+        assert_eq!(spi.read32(0), Ok(0));
+    }
+    assert_eq!(seen, [0x24]);
+}
