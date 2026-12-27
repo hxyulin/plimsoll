@@ -53,6 +53,54 @@ prove-usart-rx:
 prove-fdcan:
     just _prove fdcan
 
+# Prove RCC PLL locks, RM0468 Table 16 flash latency and manual readiness gating.
+prove-rcc:
+    just _prove rcc
+
+# Prove EXTI masked-edge non-latching, IRQ mapping and atomic rejection.
+prove-exti:
+    just _prove exti
+
+# Prove IWDG1 LSI countdown and window-mode reset boundaries.
+prove-iwdg:
+    just _prove iwdg
+
+# Prove RTC backup DBP write gating and warm/backup-domain reset behavior.
+prove-rtc-backup:
+    just _prove rtc_backup
+
+# Prove TIM1 MOE gating, preload transfers and single-edge updates across PWM timers.
+prove-pwm-timer:
+    just _prove pwm_timer
+
+# Prove ADC1 PCSEL preselection, resolution MSB extraction and atomic busy writes.
+prove-adc:
+    just _prove adc
+
+# Prove SPI MODF teardown and simplex TX-only transfers without RX overrun.
+prove-spi:
+    just _prove spi
+
+# Prove I2C v2 BUSY/ARLO, BERR, clock stretching and atomic CR2 rejection.
+prove-i2c:
+    just _prove i2c
+
+# Prove MPU priority/subregion matching and DMA/D-cache coherency contracts.
+prove-mpu-cache:
+    just _prove mpu_cache
+
+# Prove USB OTG_HS TXFFLSH EPENA protection and multi-packet transfer bounds.
+prove-usb-flush:
+    just _prove usb_flush
+
+# Prove WWDG1 timeout and early-refresh window reset boundaries.
+prove-wwdg:
+    just _prove wwdg
+
+# Prove hardware CRC agreement against a bitwise reference across reversal modes.
+prove-crc:
+    just _prove crc
+
 _prove model:
     #!/bin/sh
     set -eu

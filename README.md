@@ -63,6 +63,18 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `just prove-tim2` | One unprescaled counter step, overflow and channel 1 compare across the full register range |
 | `just prove-usart` | Every TX and DE sample for a single byte or two contiguous bytes |
 | `just prove-fdcan` | [FDCAN1](docs/fdcan.md) interrupted recovery and FIFO request preservation across INIT |
+| `just prove-rcc` | [RCC](docs/system-peripherals.md#rcc-and-pwr) PLL locks, Table 16 flash wait states and manual readiness |
+| `just prove-exti` | [EXTI](docs/system-peripherals.md#exti-and-syscfg) Table 144 masked-edge non-latching and IRQ routing |
+| `just prove-iwdg` | [IWDG1](docs/pwm-iwdg.md#iwdg1) exact LSI countdown and window-mode reset boundaries |
+| `just prove-rtc-backup` | [RTC backup](docs/system-peripherals.md#rtc-backup) DBP write gating and reset retention across all 32 words |
+| `just prove-pwm-timer` | [PWM timers](docs/pwm-iwdg.md#pwm-timers) TIM1 MOE output gating, UG preload and single-edge updates |
+| `just prove-adc` | [ADC1](docs/system-peripherals.md#adc1) PCSEL preselection, resolution extraction and atomic busy writes |
+| `just prove-spi` | [SPI](docs/serial-buses.md#spi) MODF teardown and simplex TX-only transfers |
+| `just prove-i2c` | [I2C](docs/serial-buses.md#i2c-v2) BUSY/ARLO, BERR, clock stretching and atomic CR2 rejection |
+| `just prove-mpu-cache` | [MPU and SCB](docs/soc.md#startup-and-core-registers) subregion priority and DMA/D-cache coherency hazards |
+| `just prove-usb-flush` | [USB OTG_HS](docs/usb.md) active-IN TXFFLSH protection and multi-packet bounds |
+| `just prove-wwdg` | [WWDG1](docs/extra-peripherals.md) exact timeout and early-refresh window reset boundaries |
+| `just prove-crc` | [CRC](docs/extra-peripherals.md) bitwise agreement across polynomial widths and reversal modes |
 | `KEEL=/path/to/keel just rattle-x86` | Compare ADD, ADC and SBB effects against Rattle's scalar operations |
 
 The [ST HAL probe](probes/st-gpio/README.md) and [interrupt replay](probes/interrupts/README.md)
