@@ -120,7 +120,7 @@ The [ST startup probe][startup] separately exercises the compiled HAL.
 
 ## Clocked peripherals
 
-TIM2, USART and FDCAN accept aligned 32-bit transfers at peripheral-relative byte offsets.
+TIM2, USART and FdcanRecovery accept aligned words at peripheral-relative byte offsets.
 Unsupported registers, configurations and state transitions return `RegisterError` before
 changing state. These diagnostics describe the model's limits. The caller supplies time and
 external events. No pin route, clock tree, CPU fault or interrupt latency is assumed.
@@ -161,6 +161,12 @@ Run `just prove-usart` to check the [Kani harness](../../proofs/usart.rs). It co
 the TX and DE levels against an independent 8N1 bit pattern at any 32-bit sample offset.
 It covers all byte values, guard settings, oversampling rates and DE polarities for one
 frame or two frames queued at the start. Writes during DEDT remain a separate host test.
+
+### STM32H723 FDCAN1 messages
+
+[Fdcan1](../../docs/fdcan.md) uses absolute addresses for registers and message RAM.
+It connects both interrupt lines and supports standard classic and FD data frames.
+The [Embassy replay](../../probes/embassy-can/README.md) exercises both buffered drivers.
 
 ### STM32H723 FDCAN recovery
 

@@ -4,7 +4,7 @@ Plimsoll is a Rust workspace for testing firmware drivers against independently 
 models. The first target is the STM32H723. The name comes from the load line on a ship.
 
 The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
-TIM2 counting, USART driver-enable timing, FDCAN bus-off recovery, interrupt arbitration,
+TIM2 counting, USART driver-enable timing, FDCAN transfers and recovery, interrupt arbitration,
 SysTick and full-duplex USART3 FIFOs with receive DMA. It has no external dependencies.
 Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
 comparisons are optional.
@@ -34,6 +34,7 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `just prove-nvic` | [NVIC](docs/nvic.md) preemption and return for DMA and SysTick under all priority groupings |
 | `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
 | `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order, overrun, DMA cancellation and concurrent transmission |
+| `KEEL=/path/to/keel just embassy-can` | [Embassy CAN replay](probes/embassy-can/README.md) with FIFO retries, recovery, FD and a missed setup notification |
 | `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) including full duplex, cancellation, missed wakeups and DMA errors |
 | `just prove-dma` | [DMA1 stream 0](docs/dma.md) two-byte receive block, status, error and interrupt behavior |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
@@ -46,7 +47,7 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-gpio-startup` | [Rust startup](probes/flux-gpio-startup/README.md) with Flux and rustc on the same GPIOD model |
 | `just prove-tim2` | One unprescaled counter step, overflow and channel 1 compare across the full register range |
 | `just prove-usart` | Every TX and DE sample for a single byte or two contiguous bytes |
-| `just prove-fdcan` | Recovery after any partial idle sequence, one dominant gap and a final idle run |
+| `just prove-fdcan` | [FDCAN1](docs/fdcan.md) interrupted recovery and FIFO request preservation across INIT |
 | `KEEL=/path/to/keel just rattle-x86` | Compare ADD, ADC and SBB effects against Rattle's scalar operations |
 
 The [ST HAL probe](probes/st-gpio/README.md) and [interrupt replay](probes/interrupts/README.md)
