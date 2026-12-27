@@ -1,27 +1,29 @@
 //! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
 //! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
 
-use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
+use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Serial};
 
 const VTOR: u32 = 0xe000_ed08;
+const UART5_IRQ: u16 = 53;
 const USART3_IRQ: u16 = 39;
 const DMA1_STREAM0_IRQ: u16 = 11;
 
-/// A privileged interrupt subsystem with SysTick, PendSV, USART3 and DMA1 stream 0.
+/// A privileged interrupt subsystem with SysTick, PendSV, USART3, UART5 and DMA1 stream 0.
 /// VTOR starts at the reset alias (zero). The caller maps the vector table
-/// and supplies clock edges and USART3 requests at observable bus boundaries.
+/// and supplies clock edges and serial requests at observable bus boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Interrupts {
     vtor: u32,
     nvic: Nvic,
     systick: SysTick,
     dma: Dma1Stream0,
-    usart: Usart3,
+    usart: Serial<0x4000_4800>,
+    uart5: Serial<0x4000_5000>,
 }
 
 impl Interrupts {
     /// Read one absolute MMIO address. Reading SysTick CTRL consumes COUNTFLAG.
-    /// Reading USART3 RDR removes the oldest available character.
+    /// Reading either RDR removes the oldest available character.
     ///
     /// # Errors
     ///
@@ -35,6 +37,10 @@ impl Interrupts {
             0x4000_4800..=0x4000_4bff => {
                 self.usart.read(addr, dst)?;
                 self.sample_usart()
+            }
+            0x4000_5000..=0x4000_53ff => {
+                self.uart5.read(addr, dst)?;
+                self.sample_uart5()
             }
             0xe000_e010..=0xe000_e01f => self.systick.read(addr, dst),
             0x4002_0000..=0x4002_03ff | 0x4002_0800..=0x4002_0bff => self.dma.read(addr, dst),
@@ -62,6 +68,10 @@ impl Interrupts {
             0x4000_4800..=0x4000_4bff => {
                 self.usart.write(addr, src)?;
                 self.sample_usart()
+            }
+            0x4000_5000..=0x4000_53ff => {
+                self.uart5.write(addr, src)?;
+                self.sample_uart5()
             }
             0xe000_e010..=0xe000_e01f => self.systick.write(addr, src),
             0x4002_0000..=0x4002_03ff | 0x4002_0800..=0x4002_0bff => {
@@ -113,6 +123,41 @@ impl Interrupts {
     pub fn usart3_input(&mut self, event: RxEvent) -> Result<(), RegisterError> {
         self.usart.input(event)?;
         self.sample_usart()
+    }
+
+    /// Supply one completed UART5 line event.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disabled reception, incompatible frames and errors outside DMA mode.
+    pub fn uart5_input(&mut self, event: RxEvent) -> Result<(), RegisterError> {
+        self.uart5.input(event)?;
+        self.sample_uart5()
+    }
+
+    fn sample_uart5(&mut self) -> Result<(), RegisterError> {
+        self.nvic.set_level(UART5_IRQ, self.uart5.irq_asserted())
+    }
+
+    /// Service one UART5 request with the same acknowledgement rules as USART3.
+    ///
+    /// # Errors
+    ///
+    /// Propagates interrupt sampling failures.
+    pub fn service_uart5_dma(
+        &mut self,
+        write: impl FnOnce(u32, u8) -> bool,
+    ) -> Result<bool, RegisterError> {
+        let Some(byte) = self.uart5.request() else {
+            return Ok(false);
+        };
+        let acknowledged = self.dma.uart5_rx(byte, write);
+        self.sample_dma()?;
+        if acknowledged {
+            self.uart5.pop();
+            self.sample_uart5()?;
+        }
+        Ok(acknowledged)
     }
 
     fn sample_usart(&mut self) -> Result<(), RegisterError> {

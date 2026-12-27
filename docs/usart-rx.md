@@ -1,25 +1,30 @@
-# STM32H723 USART3
+# STM32H723 USART3 and UART5
 
 [Interrupts](../crates/plimsoll/src/stm32h723/interrupts.rs) connects the
 [USART3 model](../crates/plimsoll/src/stm32h723/usart3.rs) to IRQ 39 and to
 [DMA1 stream 0](dma.md) through DMAMUX1 request 45. These are separate interrupt
 sources. DMA1 stream 0 uses IRQ 11. See [RM0468 Rev 3 Tables 7, 98 and 140][rm].
 
+UART5 uses the same register model at 0x40005000 with IRQ 53 and request 65.
+Use `uart5_input` and `service_uart5_dma` for this instance. Both the request selector
+and the stream source address (UART5_RDR at 0x40005024) must match for service.
+The model declines mismatches. It excludes cross-peripheral reads.
+
 ## Registers
 
 Use aligned little-endian words at base 0x40004800. RDR also accepts byte and halfword reads.
 TDR also accepts byte and halfword writes. Unsupported widths, addresses and configurations
 fail before mutation.
-The port starts at reset with clocks supplied. The caller provides completed 8N1 frames
+The port starts at reset with clocks supplied. The caller provides completed 8N1 or receive-only 8E2 frames
 after receiver startup. The model assumes REACK and TEACK have settled by the next observation.
 
 | Offset | Register | Supported behavior in [RM0468 Rev 3 §53.8][registers] |
 |---|---|---|
-| 0x00 | CR1 | FIFOEN, RE, TE, UE and the IDLE, RXFNE, TC, TXFNF and TXFE interrupt enables. Enabling requires FIFO mode. RE and TE change only while disabled. Clearing UE discards the queued data and resets flags. |
-| 0x04 | CR2 | One stop bit, no inversion or swapping. |
+| 0x00 | CR1 | FIFOEN, M0, PCE, PEIE, RE, TE, UE and the IDLE, RXFNE, TC, TXFNF and TXFE interrupt enables. Enabling requires FIFO mode. RE and TE change only while disabled. Clearing UE discards the queued data and resets flags. |
+| 0x04 | CR2 | One or two stop bits, no inversion or swapping. |
 | 0x08 | CR3 | DMAR, EIE and TXFTIE. DMAT, DDRE, OVRDIS and ONEBIT stay clear. |
 | 0x0C, 0x2C | BRR, PRESC | 16x oversampling with a divisor of 16 through 65535 and no prescaling. Configure while disabled (§53.5.7). |
-| 0x1C | ISR | Read status without acknowledgement. RXFNE, RXFT, RXFF, IDLE, ORE, NE and FE drive the receive checks. TC, TXFNF, TXFE and TXFT drive the transmit checks. |
+| 0x1C | ISR | Read status without acknowledgement. RXFNE, RXFT, RXFF, IDLE, ORE, NE, PE and FE drive the receive checks. TC, TXFNF, TXFE and TXFT drive the transmit checks. |
 | 0x20 | ICR | Write ones to clear the selected flags. Only bits 7 through 0 are accepted. Bit 5 clears TXFE and leaves RXFNE alone. |
 | 0x24 | RDR | Remove the oldest character. An empty read returns a placeholder zero. Consumers must test RXFNE before interpreting data. |
 | 0x28 | TDR | Queue one character and clear TC. A write to a full FIFO is rejected as a diagnostic. |
@@ -32,6 +37,13 @@ Call `usart3_input` to supply a [line event][rx]. The model accepts these events
   With RXFTCFG at reset, RXFT starts at two characters. The 17th sets RXFF. The 18th sets
   ORE and leaves the first 17 intact ([Table 418, §§53.5.4, 53.5.6 and 53.8.9][fifo]).
   RXFNEIE enables interrupts for RXFNE or ORE.
+- `Frame8E2(bits)` checks a 12-bit observation with a low start at bit 0, eight payload
+  bits (LSB first), even parity and two stops. M0 and PCE select nine bits including
+  parity. STOP = 10 selects two stops. Only the first stop is checked for FE.
+  RXFNE can rise at the end of the first stop. The caller schedules that event.
+  PEIE gates PE independently of EIE. ICR bit 0 clears PE. As for FE, the model
+  assumes DDRE=0 suppresses a bad character in FIFO DMA mode
+  ([Table 422, §§53.5.6, 53.5.12, 53.8.2–4, 53.8.9–11][rm]).
 - `Idle` supplies an idle frame after data. Clearing IDLE requires another character before
   the next idle indication. IDLEIE gates the interrupt. Startup silence is outside this model.
 - `FramingError` and `Noise` supply receive errors during DMA operation. With DDRE clear
@@ -55,7 +67,7 @@ holds 16 characters in addition to the shift register. With TXFTCFG at reset, TX
 empty places. TC sets at the end of the last stop bit if TXFE is set
 ([§§53.5.5, 53.8.1, 53.8.7 and 53.8.9][registers]).
 
-Both directions share IRQ 39 and one ICR. Clearing a flag of one direction leaves the other
+On USART3 both directions share IRQ 39 and one ICR. Clearing a flag of one direction leaves the other
 direction's flags alone.
 
 **The lifetime of a cleared TXFE is an assumption.** §53.8.11 says that TXFECF clears TXFE. It
@@ -66,7 +78,7 @@ board before relying on it.
 [ES0491 Rev 9 §§2.5.1 and 2.19][errata] cover concurrent serial DMA, SPI slave transmission,
 auto baud and one-bit sampling. The DMA model requires TRBUFF. The receiver uses fixed baud
 and majority sampling. There is no measured latency, clock drift, physical sampling, pin
-inversion, parity, break recognition, transmit DMA or cache model.
+inversion, odd parity, break recognition, transmit DMA or cache model.
 
 ## Checks
 

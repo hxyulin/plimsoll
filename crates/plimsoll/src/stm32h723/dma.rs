@@ -12,6 +12,8 @@ const M0AR: u32 = 0x4002_001c;
 const FCR: u32 = 0x4002_0024;
 const MUX: u32 = 0x4002_0800;
 const USART3_RDR: u32 = 0x4000_4824;
+const UART5_RDR: u32 = 0x4000_5024;
+const UART5_RX: u32 = 65;
 const USART3_RX: u32 = 45;
 const EGE: u32 = 1 << 9;
 
@@ -28,9 +30,9 @@ const TEIF: u32 = 1 << 3;
 const HTIF: u32 = 1 << 4;
 const TCIF: u32 = 1 << 5;
 
-/// One DMA1 receive stream in direct mode, with one USART3 request per byte.
+/// One DMA1 receive stream in direct mode, with one serial request per byte.
 ///
-/// DMA1, DMAMUX1, USART3 and the destination memory must already be clocked.
+/// DMA1, DMAMUX1, the serial port and the destination memory must already be clocked.
 /// Each request completes or fails before the next bus transaction. Only the caller
 /// owns the RAM and decides whether a DMA bus write succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +100,7 @@ impl Dma1Stream0 {
         Ok(())
     }
 
-    /// Write one register. Only byte-wide peripheral-to-memory transfers from USART3
+    /// Write one register. Only byte-wide peripheral-to-memory transfers from USART3 or UART5
     /// are supported. Use an even transfer count to make the halfway point exact.
     ///
     /// # Errors
@@ -111,7 +113,7 @@ impl Dma1Stream0 {
             let mut bytes = self.mux.to_le_bytes();
             bytes[lane..lane + src.len()].copy_from_slice(src);
             let value = u32::from_le_bytes(bytes);
-            if !matches!(value & !EGE, 0 | USART3_RX) {
+            if !matches!(value & !EGE, 0 | USART3_RX | UART5_RX) {
                 return Err(RegisterError::Configuration);
             }
             self.mux = value;
@@ -175,7 +177,9 @@ impl Dma1Stream0 {
                 return Err(RegisterError::State);
             }
             // ES0491 Rev 9 §2.5.1 requires TRBUFF to avoid the USART lockup.
-            if value & TRBUFF == 0 || self.peripheral != USART3_RDR || !self.count.is_multiple_of(2)
+            if value & TRBUFF == 0
+                || !matches!(self.peripheral, USART3_RDR | UART5_RDR)
+                || !self.count.is_multiple_of(2)
             {
                 return Err(RegisterError::Configuration);
             }
@@ -202,7 +206,15 @@ impl Dma1Stream0 {
     /// The callback performs one write at the absolute byte address and returns true
     /// on success. Return false for a bus error without modifying memory.
     pub fn usart3_rx(&mut self, byte: u8, write: impl FnOnce(u32, u8) -> bool) -> bool {
-        if self.control & EN == 0 || self.mux & !EGE != USART3_RX || self.remaining == 0 {
+        self.peripheral == USART3_RDR && self.receive(USART3_RX, byte, write)
+    }
+
+    pub(super) fn uart5_rx(&mut self, byte: u8, write: impl FnOnce(u32, u8) -> bool) -> bool {
+        self.peripheral == UART5_RDR && self.receive(UART5_RX, byte, write)
+    }
+
+    fn receive(&mut self, request: u32, byte: u8, write: impl FnOnce(u32, u8) -> bool) -> bool {
+        if self.control & EN == 0 || self.mux & !EGE != request || self.remaining == 0 {
             return false;
         }
         // The increment range was checked when EN rose. M0AR is the programmed base.
