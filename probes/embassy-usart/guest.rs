@@ -16,6 +16,9 @@ use embassy_stm32::{bind_interrupts, dma, peripherals, rcc};
 mod duplex;
 
 bind_interrupts!(struct Irqs {
+    #[cfg(feature = "dbus")]
+    UART5 => usart::InterruptHandler<peripherals::UART5>;
+    #[cfg(not(feature = "dbus"))]
     USART3 => usart::InterruptHandler<peripherals::USART3>;
     DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
     #[cfg(feature = "duplex")]
@@ -40,6 +43,7 @@ fn marker<const ID: u8>(arg: usize) {
     unsafe { (0x2000_3f00 as *mut usize).write_volatile((usize::from(ID) << 16) | arg) }
 }
 
+#[cfg(not(feature = "dbus"))]
 fn wait<F: Future>(future: F, cancel: bool, cx: &mut Context<'_>) -> Option<F::Output> {
     let mut future = pin!(future);
     READY.store(false, Ordering::Relaxed);
@@ -59,6 +63,7 @@ fn wait<F: Future>(future: F, cancel: bool, cx: &mut Context<'_>) -> Option<F::O
     }
 }
 
+#[cfg(not(feature = "dbus"))]
 // SAFETY: The linker script names this unique symbol as the reset handler.
 #[unsafe(no_mangle)]
 pub extern "C" fn probe() -> ! {
@@ -116,6 +121,9 @@ pub extern "C" fn probe() -> ! {
     // SAFETY: Keel stops at this breakpoint. Trap if execution resumes.
     unsafe { asm!("bkpt #42", "udf #0", options(noreturn, nostack)) }
 }
+
+#[cfg(feature = "dbus")]
+mod receiver;
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {

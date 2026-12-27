@@ -5,18 +5,19 @@
 [DMA1 stream 0](dma.md) through DMAMUX1 request 45. These are separate interrupt
 sources. DMA1 stream 0 uses IRQ 11. See [RM0468 Rev 3 Tables 7, 98 and 140][rm].
 
-UART5 is receive-only here. It uses the same register model at 0x40005000 with IRQ 53 and request 65.
+UART5 uses the same model for RX at 0x40005000 with IRQ 53 and request 65.
 Use `uart5_input` and `service_uart5_dma` for this instance. Both the request selector
 and the stream source address (UART5_RDR at 0x40005024) must match for service.
 The model declines mismatches. It excludes cross-peripheral reads.
 
 ## Registers
 
-Use aligned little-endian words at base 0x40004800. RDR also accepts byte and halfword reads.
+Use aligned little-endian words at each base (0x40004800 for USART3).
+RDR also accepts byte and halfword reads.
 TDR also accepts byte and halfword writes. Unsupported widths, addresses and configurations
 fail before mutation.
-The port starts at reset with clocks supplied. The caller provides completed 8N1 or receive-only 8E2 frames
-after receiver startup. The model assumes REACK and TEACK have settled by the next observation.
+The port starts at reset with clocks supplied. Supply 8N1 or receive-only 8E2 frames after startup.
+The model assumes REACK and TEACK have settled by the next observation.
 
 | Offset | Register | Supported behavior in [RM0468 Rev 3 §53.8][registers] |
 |---|---|---|
@@ -67,8 +68,8 @@ holds 16 characters in addition to the shift register. With TXFTCFG at reset, TX
 empty places. TC sets at the end of the last stop bit if TXFE is set
 ([§§53.5.5, 53.8.1, 53.8.7 and 53.8.9][registers]).
 
-On USART3 both directions share IRQ 39 and one ICR. Clearing a flag of one direction leaves the other
-direction's flags alone.
+On USART3 both directions share IRQ 39 and one ICR. Clearing a flag in one direction leaves
+the other direction unchanged.
 
 **The lifetime of a cleared TXFE is an assumption.** §53.8.11 says that TXFECF clears TXFE. It
 does not say when hardware sets TXFE again while the FIFO stays empty. The model keeps it
@@ -91,6 +92,7 @@ The third sends any two bytes while a character and an idle gap arrive at any 32
 offset. Clearing IDLE must leave every TX sample and TC unchanged.
 These bounded proofs cover the device implementation. The
 [Embassy replay](../probes/embassy-usart/README.md) checks compiled driver behavior separately.
+See the [UART5 replay](../probes/embassy-usart/README.md#uart5-dbus) for DBUS loss and recovery.
 
 [rm]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf
 [registers]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=2107
