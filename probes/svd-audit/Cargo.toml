@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "svd-audit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+plimsoll = { path = "../../crates/plimsoll" }
+stm32-metapac = { version = "=21.0.0", default-features = false, features = [
+    "stm32h723vg",
+    "metadata",
+] }

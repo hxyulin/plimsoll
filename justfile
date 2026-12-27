@@ -143,3 +143,15 @@ flux-thumb:
 # Run the buffered Embassy FDCAN1 driver at both optimization levels.
 embassy-can:
     sh probes/embassy-can/run.sh
+
+# Audit Plimsoll bases, offsets, reset values, IRQs and DMAMUX routes against STM32H723 SVD/metapac.
+svd-audit:
+    SVD_AUDIT_STRICT=1 sh probes/svd-audit/run.sh
+
+# Build and run the bare-metal STM32H723 hardware-vs-Plimsoll conformance probe under Keel.
+hw-conformance:
+    sh probes/hw-conformance/run.sh
+
+# Replay unmodified embassy-stm32 0.6.0 SPI, I2C, ADC1, PWM, EXTI, USB and IWDG drivers on Plimsoll.
+embassy-peripherals:
+    sh probes/embassy-peripherals/run.sh

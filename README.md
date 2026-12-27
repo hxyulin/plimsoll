@@ -50,6 +50,9 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
 | `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order, overrun, DMA cancellation and concurrent transmission |
 | `KEEL=/path/to/keel just embassy-can` | [Embassy CAN replay](probes/embassy-can/README.md) with FIFO retries, recovery, FD and a missed setup notification |
+| `KEEL=/path/to/keel just embassy-peripherals` | [Embassy peripheral replay](probes/embassy-peripherals/README.md) for SPI, I2C, ADC1, PWM, EXTI, USB and IWDG with fault injection |
+| `just svd-audit` | [SVD/metapac audit](probes/svd-audit/README.md) of 52 peripheral bases, 728 offsets, 576 RCC bits, NVIC IRQs and DMAMUX routes |
+| `KEEL=/path/to/keel just hw-conformance` | [Hardware differential probe](probes/hw-conformance/README.md) with 240 bare-metal observations ready to flash and `--diff` on silicon |
 | `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) including full duplex, cancellation, missed wakeups and DMA errors |
 | `just prove-dma` | [DMA1](docs/dma.md) receive blocks, bus errors and stream isolation |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
