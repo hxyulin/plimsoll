@@ -22,6 +22,7 @@ const TXFNFIE: u32 = 1 << 7;
 const FIFOEN: u32 = 1 << 29;
 const TXFEIE: u32 = 1 << 30;
 const EIE: u32 = 1;
+const DMAT: u32 = 1 << 7;
 const DMAR: u32 = 1 << 6;
 const TXFTIE: u32 = 1 << 23;
 const FE: u32 = 2;
@@ -189,7 +190,7 @@ impl Usart3 {
             CR2 | BRR | PRESC if self.cr1 & UE != 0 => return Err(RegisterError::State),
             CR2 | PRESC if value == 0 => {}
             BRR if value <= 0xffff => self.divisor = value,
-            CR3 if value & !(DMAR | EIE | TXFTIE) == 0 => self.cr3 = value,
+            CR3 if value & !(DMAT | DMAR | EIE | TXFTIE) == 0 => self.cr3 = value,
             // ICR bit 5 clears TXFE, independently of ISR bit 5 (RXFNE).
             ICR if value & !0xff == 0 => {
                 self.flags &= !value;
@@ -278,6 +279,10 @@ impl Usart3 {
             || (self.cr1 & TXFEIE != 0 && status & TXFE != 0)
             || (self.cr3 & TXFTIE != 0 && status & TXFT != 0)
             || (self.cr3 & EIE != 0 && self.flags & (ORE | NE | FE) != 0)
+    }
+
+    pub(super) fn tx_request(&self) -> bool {
+        self.tx_enabled() && self.cr3 & DMAT != 0 && self.tx.len < CAPACITY
     }
 
     pub(super) fn request(&self) -> Option<u8> {

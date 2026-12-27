@@ -177,7 +177,7 @@ fn unsupported_configuration_and_access_fail_before_any_mutation() {
     let mut dma = configured(4);
     assert_eq!(word(&Dma1Stream0::default(), 0x4002_0024), 0x21);
     for (address, value) in [
-        (0x4002_0800, 46_u32),
+        (0x4002_0800, 47_u32),
         (0x4002_0800, 0x1002d),
         (0x4002_0010, 0x41d),
         (0x4002_0010, 0x0010_045d),
@@ -200,7 +200,7 @@ fn unsupported_configuration_and_access_fail_before_any_mutation() {
     assert_eq!(dma.write(0x4002_0000, &[0; 4]), Err(RegisterError::Access));
     assert_eq!(dma.write(0x4002_0801, &[0; 2]), Err(RegisterError::Access));
     assert_eq!(dma.write(0x4002_0010, &[1]), Err(RegisterError::Access));
-    assert_eq!(dma.write(0x4002_0028, &[0; 4]), Err(RegisterError::Access));
+    assert_eq!(dma.write(0x4002_00d0, &[0; 4]), Err(RegisterError::Access));
     assert_eq!(dma, before);
 }
 
@@ -265,4 +265,139 @@ fn a_single_stop_store_leaves_protected_priority_and_increment_fields_intact() {
     assert_eq!(word(&dma, 0x4002_0014), 3);
     assert_eq!(word(&dma, 0x4002_0000), 0x20);
     assert!(dma.irq_asserted());
+}
+
+#[test]
+fn each_stream_has_its_own_flags_clear_mask_and_vector() {
+    use plimsoll::stm32h723::{Exception, Interrupts};
+    for (i, irq) in [11_u16, 12, 13, 14, 15, 16, 17, 47].into_iter().enumerate() {
+        let mut io = Interrupts::default();
+        let shift = [0, 6, 16, 22][i % 4];
+        let bank = if i < 4 { 0x4002_0000 } else { 0x4002_0004 };
+        let cr = 0x4002_0010 + 24 * i as u32;
+        for (addr, value) in [
+            (0xe000_e100 + 4 * u32::from(irq / 32), 1_u32 << (irq % 32)),
+            (0x4002_0800 + 4 * i as u32, 45),
+            (cr + 8, 0x4000_4824),
+            (cr + 4, 2),
+            (cr, 0x0010_0019),
+        ] {
+            io.write(addr, &value.to_le_bytes()).unwrap();
+        }
+        for b in [1, 2] {
+            assert!(io.usart3_rx(b, |_, _| true).unwrap());
+        }
+        let mut flags = [0; 4];
+        io.read(bank, &mut flags).unwrap();
+        assert_eq!(u32::from_le_bytes(flags), 0x30 << shift);
+        assert_eq!(io.select(false).unwrap().0, Exception::External(irq));
+        io.write(bank + 8, &(0x3d_u32 << shift).to_le_bytes())
+            .unwrap();
+        io.read(bank, &mut flags).unwrap();
+        assert_eq!(flags, [0; 4]);
+    }
+}
+
+#[test]
+fn an_active_request_cannot_be_routed_to_two_streams() {
+    let mut dma = configured(2);
+    set(&mut dma, 0x4002_0010, 0x0010_0001);
+    set(&mut dma, 0x4002_0804, 45);
+    set(&mut dma, 0x4002_0030, 0x4000_4824);
+    let old = dma;
+    assert_eq!(
+        dma.write(0x4002_0028, &0x0010_0001_u32.to_le_bytes()),
+        Err(RegisterError::State)
+    );
+    assert_eq!(old, dma);
+}
+
+fn duplex(priority: u32) -> plimsoll::stm32h723::Interrupts {
+    let mut io = plimsoll::stm32h723::Interrupts::default();
+    for (addr, value) in [
+        (0x4000_480c, 64_u32),
+        (0x4000_4800, 0x2000_000d),
+        (0x4002_0800, 45),
+        (0x4002_0018, 0x4000_4824),
+        (0x4002_0014, 2),
+        (0x4002_0010, 0x0011_0401),
+        (0x4002_081c, 46),
+        (0x4002_00c0, 0x4000_4828),
+        (0x4002_00bc, 18),
+        (0x4002_00c4, 0x3000_0100),
+        (0x4002_00b8, 0x0010_0445 | priority << 16),
+    ] {
+        io.write(addr, &value.to_le_bytes()).unwrap();
+    }
+    io
+}
+
+#[test]
+fn priority_then_stream_number_selects_one_request_per_grant() {
+    for priority in 0..4 {
+        let mut io = duplex(priority);
+        io.write(0x4000_4808, &0xc0_u32.to_le_bytes()).unwrap();
+        io.usart3_input(plimsoll::stm32h723::RxEvent::Byte(5))
+            .unwrap();
+        let mut rx = None;
+        let mut tx = None;
+        assert!(
+            io.grant_usart3_dma(
+                |addr| {
+                    tx = Some(addr);
+                    Some(9)
+                },
+                |addr, b| {
+                    rx = Some((addr, b));
+                    true
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(rx, (priority <= 1).then_some((0, 5)));
+        assert_eq!(tx, (priority > 1).then_some(0x3000_0100));
+    }
+}
+
+#[test]
+fn tx_waits_for_dmat_and_space_and_a_failed_read_never_reaches_tdr() {
+    let mut io = duplex(0);
+    assert!(
+        !io.grant_usart3_dma(|_| unreachable!(), |_, _| unreachable!())
+            .unwrap()
+    );
+    io.write(0x4000_4808, &0x80_u32.to_le_bytes()).unwrap();
+    for i in 0..17 {
+        assert!(
+            io.grant_usart3_dma(
+                |a| {
+                    assert_eq!(a, 0x3000_0100 + i);
+                    Some(1)
+                },
+                |_, _| unreachable!()
+            )
+            .unwrap()
+        );
+    }
+    assert!(
+        !io.grant_usart3_dma(|_| unreachable!(), |_, _| unreachable!())
+            .unwrap()
+    );
+    io.advance_usart3_tx(160).unwrap();
+    assert!(
+        io.grant_usart3_dma(
+            |a| {
+                assert_eq!(a, 0x3000_0111);
+                None
+            },
+            |_, _| unreachable!()
+        )
+        .unwrap()
+    );
+    io.advance_usart3_tx(16 * 160).unwrap();
+    let mut buf = [0; 4];
+    io.read(0x4002_0004, &mut buf).unwrap();
+    assert_eq!(u32::from_le_bytes(buf), 0x18 << 22);
+    io.read(0x4000_481c, &mut buf).unwrap();
+    assert_ne!(u32::from_le_bytes(buf) & 64, 0);
 }

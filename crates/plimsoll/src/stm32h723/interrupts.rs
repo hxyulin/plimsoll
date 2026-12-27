@@ -1,13 +1,13 @@
 //! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
 //! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
 
-use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
+use super::{Dma1, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
 
 const VTOR: u32 = 0xe000_ed08;
 const USART3_IRQ: u16 = 39;
-const DMA1_STREAM0_IRQ: u16 = 11;
+const DMA1_IRQS: [u16; 8] = [11, 12, 13, 14, 15, 16, 17, 47];
 
-/// A privileged interrupt subsystem with SysTick, PendSV, USART3 and DMA1 stream 0.
+/// A privileged interrupt subsystem with SysTick, PendSV, USART3 and DMA1.
 /// VTOR starts at the reset alias (zero). The caller maps the vector table
 /// and supplies clock edges and USART3 requests at observable bus boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub struct Interrupts {
     vtor: u32,
     nvic: Nvic,
     systick: SysTick,
-    dma: Dma1Stream0,
+    dma: Dma1,
     usart: Usart3,
 }
 
@@ -119,6 +119,22 @@ impl Interrupts {
         self.nvic.set_level(USART3_IRQ, self.usart.irq_asserted())
     }
 
+    /// Grant one arbitrated RX or TX beat. A failed read (None) or write (false)
+    /// stops the winning stream with TEIF. Returns false if no request was eligible.
+    ///
+    /// # Errors
+    /// Propagates USART access or interrupt sampling errors.
+    pub fn grant_usart3_dma(
+        &mut self,
+        read: impl FnOnce(u32) -> Option<u8>,
+        write: impl FnOnce(u32, u8) -> bool,
+    ) -> Result<bool, RegisterError> {
+        let granted = self.dma.grant(&mut self.usart, read, write)?;
+        self.sample_dma()?;
+        self.sample_usart()?;
+        Ok(granted)
+    }
+
     /// Service at most one pending receive request. Acknowledgement consumes the
     /// oldest character even if its subsequent SRAM write fails.
     ///
@@ -160,8 +176,10 @@ impl Interrupts {
     }
 
     fn sample_dma(&mut self) -> Result<(), RegisterError> {
-        self.nvic
-            .set_level(DMA1_STREAM0_IRQ, self.dma.irq_asserted())
+        for (irq, level) in DMA1_IRQS.into_iter().zip(self.dma.levels()) {
+            self.nvic.set_level(irq, level)?;
+        }
+        Ok(())
     }
 
     /// Return the eligible exception and address of its vector word.
