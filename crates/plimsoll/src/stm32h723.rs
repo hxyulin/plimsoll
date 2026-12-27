@@ -13,6 +13,7 @@ mod systick;
 mod tim2;
 mod usart;
 mod usart3;
+mod usb;
 
 pub use dma::{Dma1, Dma1 as Dma1Stream0, DmaBeat};
 pub use fdcan::{CanFrame, CanLevel, Fdcan1, FdcanRecovery};
@@ -27,6 +28,7 @@ pub use systick::SysTick;
 pub use tim2::Tim2;
 pub use usart::UsartTx;
 pub use usart3::RxEvent;
+pub use usb::UsbOtgHs;
 
 /// Diagnostic for a register transaction outside a device's supported subset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

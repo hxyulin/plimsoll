@@ -1,0 +1,277 @@
+//! RM0468 Rev 3 §§62.14, 62.15.6. ES0491 Rev 9 §2.23.1 concerns host mode only.
+use plimsoll::stm32h723::{
+    RegisterError::{Access, Configuration, State},
+    UsbOtgHs,
+};
+
+fn connected() -> UsbOtgHs {
+    let mut usb = UsbOtgHs::default();
+    usb.write32(0, 0xc0).unwrap();
+    usb.write32(0x0c, 0x4000_1440).unwrap();
+    usb.write32(0x38, 0x10000).unwrap();
+    usb.write32(0x800, 0x0220_0003).unwrap();
+    usb.write32(0x804, 0).unwrap();
+    usb.bus_reset().unwrap();
+    usb.write32(0x14, 0x3000).unwrap();
+    usb
+}
+
+#[test]
+fn reset_values_include_both_ends_of_each_endpoint_bank() {
+    let mut usb = UsbOtgHs::default();
+    for (offset, value) in [
+        (0, 0x10000),
+        (4, 0),
+        (8, 0),
+        (12, 0x1400),
+        (16, 0x8000_0000),
+        (20, 0x0400_0020),
+        (24, 0),
+        (28, 0),
+        (32, 0),
+        (36, 1024),
+        (40, 0x0200_0200),
+        (0x3c, 0x2300),
+        (0x104, 0x0200_0400),
+        (0x120, 0x0200_1200),
+        (0x800, 0x0220_0000),
+        (0x804, 2),
+        (0x808, 0x10),
+        (0x810, 0),
+        (0x814, 0),
+        (0x818, 0),
+        (0x81c, 0),
+        (0x834, 0),
+        (0x900, 0),
+        (0x908, 128),
+        (0x910, 0),
+        (0x918, 512),
+        (0xa00, 0),
+        (0xa08, 128),
+        (0xa10, 0),
+        (0xa18, 512),
+        (0xb00, 0x8000),
+        (0xb08, 128),
+        (0xb10, 0),
+        (0xc00, 0),
+        (0xc08, 128),
+        (0xc10, 0),
+        (0xe00, 0x200b_8000),
+    ] {
+        assert_eq!(usb.read32(offset), Ok(value), "offset {offset:#x}");
+    }
+    assert_eq!(usb.read32(0x38).unwrap() >> 16, 0);
+    assert!(usb.soft_disconnected());
+    assert_eq!(usb.bus_reset(), Err(State));
+}
+
+#[test]
+fn bus_reset_drops_old_packets_and_soft_reset_preserves_only_selected_fields() {
+    let mut usb = connected();
+    usb.write32(0x800, 0x0220_07f3).unwrap();
+    assert_eq!(usb.device_address(), 127);
+    usb.write32(0x1000, 1).unwrap();
+    usb.write32(8, 1).unwrap();
+    usb.write32(0x18, 0x1000).unwrap();
+    usb.bus_reset().unwrap();
+    assert_eq!(usb.device_address(), 0);
+    assert_eq!(usb.read32(0x918), Ok(512));
+    assert!(usb.irq_asserted());
+    usb.write32(0x14, 0x1000).unwrap();
+    assert!(!usb.irq_asserted());
+    assert_eq!(usb.read32(0x14), Ok(0x0400_2020));
+    usb.write32(0x10, 1).unwrap();
+    assert_eq!(usb.read32(0x800), Ok(0x0220_0003));
+    assert_eq!(usb.read32(0x38), Ok(0x10000));
+    assert_eq!(usb.read32(8), Ok(0));
+    assert_eq!(usb.read32(12), Ok(0x1400));
+    assert!(!usb.soft_disconnected());
+}
+
+#[test]
+fn setup_completion_interrupt_waits_for_the_status_pop_and_every_mask() {
+    let mut usb = connected();
+    usb.write32(8, 1).unwrap();
+    usb.write32(0x18, 1 << 19).unwrap();
+    usb.write32(0x814, 8).unwrap();
+    usb.write32(0xb10, 3 << 29).unwrap();
+    usb.deliver_setup([0x80, 6, 0, 1, 0, 0, 18, 0]).unwrap();
+    assert_eq!(usb.read32(0xb10), Ok(2 << 29));
+    usb.write32(0x14, 0x0400_0030).unwrap();
+    assert_eq!(usb.read32(0x14), Ok(0x0400_0030));
+    for reg in [0x1c, 0x1c, 0x20] {
+        assert_eq!(usb.read32(reg), Ok(0xc0080));
+    }
+    assert_eq!(usb.read32(0x20), Err(State));
+    assert_eq!(usb.read32(0x1000), Ok(0x0100_0680));
+    assert_eq!(usb.read32(0x1000), Ok(18 << 16));
+    assert_eq!(usb.read32(0x818), Ok(0));
+    assert_eq!(usb.read32(0x20), Ok(0x80000));
+    assert_eq!(usb.read32(0x818), Ok(1 << 16));
+    assert!(!usb.irq_asserted());
+    usb.write32(0x81c, 1 << 16).unwrap();
+    assert!(usb.irq_asserted());
+    usb.write32(0xb08, 8).unwrap();
+    assert!(!usb.irq_asserted());
+    assert_eq!(usb.read32(0x14), Ok(0x0400_0020));
+}
+
+#[test]
+fn short_out_packets_need_fifo_space_and_rearming_and_toggle_the_pid() {
+    let mut usb = connected();
+    usb.write32(0xb30, 0x80040).unwrap();
+    usb.write32(0xb20, 0x8408_8040).unwrap();
+    usb.write32(0x24, 3).unwrap();
+    let data = [1, 2, 3, 4, 5];
+    let before = usb.clone();
+    assert_eq!(usb.deliver_out(1, &data), Err(State));
+    assert_eq!(usb, before);
+    usb.write32(0x24, 4).unwrap();
+    usb.deliver_out(1, &data).unwrap();
+    assert_eq!(usb.read32(0x20), Ok(0x40051));
+    assert_eq!(usb.read32(0x1000), Ok(0x0403_0201));
+    assert_eq!(usb.read32(0x1000), Ok(5));
+    assert_eq!(usb.read32(0x20), Ok(0x60001));
+    assert_eq!(usb.read32(0xb30), Ok(59));
+    assert_eq!(usb.read32(0xb28), Ok(0x81));
+    usb.write32(0xb30, 0x80040).unwrap();
+    assert_eq!(usb.deliver_out(1, &data), Err(State));
+    usb.write32(0xb20, 0x8408_8040).unwrap();
+    usb.deliver_out(1, &data).unwrap();
+    assert_eq!(usb.read32(0x1c), Ok(0x50051));
+    usb.write32(0x10, 0x10).unwrap();
+    assert_eq!(usb.read32(0x1c), Ok(0));
+}
+
+#[test]
+fn only_a_host_ack_completes_in_and_txfe_tracks_fifo_words() {
+    let mut usb = connected();
+    usb.write32(8, 128).unwrap();
+    usb.write32(0x120, 0x0010_0080).unwrap();
+    usb.write32(0x810, 1).unwrap();
+    usb.write32(0x81c, 256).unwrap();
+    usb.write32(0x18, 1 << 18).unwrap();
+    usb.write32(0xa10, 0x80005).unwrap();
+    usb.write32(0xa00, 0x860c_8040).unwrap();
+    usb.write32(0x9000, 0x0403_0201).unwrap();
+    assert_eq!(usb.read32(0xa18), Ok(15));
+    assert_eq!(usb.take_in(8), None);
+    usb.write32(0x9000, 0xffff_ff05).unwrap();
+    assert_eq!(usb.read32(0xa08), Ok(0));
+    assert_eq!(usb.take_in(8), Some(vec![1, 2, 3, 4, 5]));
+    assert_eq!(usb.take_in(8), None);
+    assert_eq!(usb.read32(0xa18), Ok(16));
+    assert_eq!(usb.read32(0x818), Ok(256));
+    assert!(!usb.irq_asserted());
+    usb.write32(8, 129).unwrap();
+    assert!(usb.irq_asserted());
+    usb.write32(0xa08, 0x81).unwrap();
+    assert_eq!(usb.read32(0xa08), Ok(0x80));
+    assert!(!usb.irq_asserted());
+    usb.write32(0x834, 256).unwrap();
+    assert!(usb.irq_asserted());
+    usb.write32(0x9000, 1).unwrap();
+    assert!(!usb.irq_asserted());
+    usb.write32(0x10, 0x220).unwrap();
+    assert!(usb.irq_asserted());
+}
+
+#[test]
+fn ep_zero_supports_zero_length_packets_and_disconnect_blocks_host_tokens() {
+    let mut usb = connected();
+    usb.write32(0x910, 0x80000).unwrap();
+    usb.write32(0x900, 0x8400_0000).unwrap();
+    assert_eq!(usb.take_in(0), Some(vec![]));
+    usb.write32(0xb00, 0x0400_0000).unwrap();
+    usb.deliver_out(0, &[]).unwrap();
+    assert_eq!(usb.read32(0x20), Ok(0x50000));
+    assert_eq!(usb.read32(0x20), Ok(0x60000));
+    usb.write32(0x804, 2).unwrap();
+    assert!(usb.soft_disconnected());
+    assert_eq!(usb.deliver_setup([0; 8]), Err(State));
+}
+
+#[test]
+fn invalid_registers_modes_and_host_packets_have_no_side_effects() {
+    let mut usb = connected();
+    let before = usb.clone();
+    for (reg, value, error) in [
+        (8, 0x20, Configuration),
+        (12, 1 << 29, Configuration),
+        (0x24, 1025, Configuration),
+        (0x104, 0x000f_0000, Configuration),
+        (0x124, 0, Access),
+        (0x10, 0x260, Configuration),
+        (0x18, 1, Configuration),
+        (0x800, 0x0220_0000, Configuration),
+        (0x814, 128, Configuration),
+        (0x818, 1, Access),
+        (0x930, 2 << 19, Configuration),
+        (0x920, 0x8648_8040, Configuration),
+        (0x938, 0, Access),
+        (0xc20, 1, Access),
+        (0x1004, 0, Access),
+        (0xa000, 0, Access),
+    ] {
+        assert_eq!(usb.write32(reg, value), Err(error), "offset {reg:#x}");
+        assert_eq!(usb, before);
+    }
+    assert_eq!(usb.deliver_out(9, &[]), Err(Access));
+    assert_eq!(usb.deliver_out(1, &[0; 65]), Err(Configuration));
+    assert_eq!(usb.take_in(9), None);
+    assert_eq!(usb, before);
+}
+
+#[test]
+fn half_empty_and_empty_tx_thresholds_are_read_only_levels() {
+    let mut usb = connected();
+    usb.write32(0x104, 0x0010_0040).unwrap();
+    usb.write32(0x834, 2).unwrap();
+    for word in 0..8 {
+        usb.write32(0x2000, word).unwrap();
+    }
+    assert_eq!(usb.read32(0x928), Ok(128));
+    usb.write32(0x928, 128).unwrap();
+    assert_eq!(usb.read32(0x818), Ok(2));
+    usb.write32(0x2000, 8).unwrap();
+    assert_eq!(usb.read32(0x818), Ok(0));
+    for word in 9..16 {
+        usb.write32(0x2000, word).unwrap();
+    }
+    assert_eq!(usb.write32(0x2000, 16), Err(State));
+    usb.write32(0x10, 0x60).unwrap();
+    usb.write32(8, 128).unwrap();
+    assert_eq!(usb.read32(0x818), Ok(2));
+    usb.write32(0x2000, 0).unwrap();
+    assert_eq!(usb.read32(0x818), Ok(0));
+}
+
+#[test]
+fn frame_numbers_wrap_and_three_milliseconds_of_silence_suspend_the_device() {
+    let mut usb = connected();
+    usb.advance_us(2_047_999);
+    assert_eq!(usb.read32(0x808).unwrap() >> 8, 2047);
+    usb.advance_us(1);
+    assert_eq!(usb.read32(0x808).unwrap() >> 8, 0);
+    usb.set_sof(false).unwrap();
+    usb.advance_us(2999);
+    assert_eq!(usb.read32(0x808).unwrap() & 1, 0);
+    usb.advance_us(1);
+    assert_eq!(usb.read32(0x808).unwrap() & 1, 1);
+    assert_ne!(usb.read32(0x14).unwrap() & 0x800, 0);
+    usb.set_sof(true).unwrap();
+    assert_eq!(usb.read32(0x808).unwrap() & 1, 0);
+    assert_ne!(usb.read32(0x14).unwrap() >> 31, 0);
+}
+
+#[test]
+fn ep_zero_out_tracks_the_in_packet_size() {
+    let mut usb = connected();
+    usb.write32(0x900, 3).unwrap();
+    usb.write32(0xb00, 0x0400_0000).unwrap();
+    assert_eq!(usb.read32(0xb00), Ok(0x8003));
+    usb.write32(0xb10, 0x80009).unwrap();
+    let before = usb.clone();
+    assert_eq!(usb.write32(0xb00, 0x8400_0000), Err(Configuration));
+    assert_eq!(usb, before);
+}
