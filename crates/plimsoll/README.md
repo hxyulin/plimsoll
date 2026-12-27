@@ -38,6 +38,58 @@ Kani 0.68.0 and CBMC 6.11.0. This path needs neither Keel nor vendor files.
 [errata]:
   https://www.st.com/resource/en/errata_sheet/es0491-stm32h72xx73xx-device-errata-stmicroelectronics.pdf
 
+## STM32H723 GPIOD startup
+
+[`Gpiod`](src/stm32h723/gpiod.rs) adds clock gating, reset and pin configuration to
+`GpioOutput`. All addresses are absolute ([RM0468 Rev 3 Table 7][map]). Both RCC bits
+start clear. Use aligned words for RCC and naturally aligned byte, halfword or word
+transactions for GPIOD.
+
+| Address | Register | Behavior |
+|---|---|---|
+| 0x580244E0 or 0x58024540 | AHB4ENR or C1_AHB4ENR | Bit 3 enables the same gate through either address. |
+| 0x58024488 | AHB4RSTR | Bit 3 asserts reset. Clearing it releases reset. |
+| 0x58020C00 | MODER | All 16 pins reset to analog mode (0xFFFFFFFF). |
+| 0x58020C04 | OTYPER | Bits 0–15 select open drain when set. |
+| 0x58020C08, 0x58020C0C | OSPEEDR, PUPDR | Store speed and pull fields. Reject pull encoding 3. |
+| 0x58020C14, 0x58020C18 | ODR, BSRR | Use the latch semantics above. |
+| 0x58020C20, 0x58020C24 | AFRL, AFRH | Store four bits per alternate function selector. |
+
+The gate follows one timing scenario from [§8.5.10][gate]. D3 starts in DRun. After a
+rising GPIODEN bit, supply two AHB4 periods with `advance_ahb_clocks(2)` before using
+the port. This selects the maximum enable delay. Register accesses consume no implicit
+time. Disable stops the clock immediately and retains the port state. The model excludes
+races with a trailing edge during the possible 1.5-period disable delay. Without an active
+clock, writes are ignored and reads return `RegisterError::State` to flag invalid data.
+This diagnostic makes no prediction of a bus fault.
+
+Asserting GPIODRST resets MODER to analog, clears the other port registers and leaves
+GPIODEN alone. The model rejects port accesses during reset, other RCC bits, reserved
+settings and unsupported registers including IDR and LCKR. See [§8.7.30][reset],
+[§8.7.42 Table 65][enable] and [§§11.4.1–4, 6–7, 9–10][config].
+
+`drive(pin)` reports the output buffer state from [§§11.3.9–10, 12–13][drive].
+Input and analog modes release the buffer. Open drain drives low or releases the buffer.
+Push-pull drives the latched level. Alternate mode returns a diagnostic because the
+peripheral signal is external to this model. Pin routing, pad voltage, pull strength,
+slew rate, domain wakeup and reset pulse timing are outside scope. [ES0491 Rev 9][errata]
+lists no exception for these operations on revisions A and Z.
+
+The [tests](tests/gpiod.rs) cover both gate addresses, all 16 pins, reset, subword
+updates and rejected transfers. Run `just prove-gpiod` to check the [Kani harness][proof].
+It tries one preload at every 32-bit AHB4 period count after enable. It checks the latch,
+drive and subsequent reset for every 16-bit preload, output type word and selected pin.
+The [ST startup probe][startup] separately exercises the compiled HAL.
+
+[map]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=134
+[gate]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=353
+[reset]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=414
+[enable]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=438
+[config]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=518
+[drive]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=514
+[proof]: ../../proofs/gpiod.rs
+[startup]: ../../probes/st-gpio-startup/README.md
+
 ## Clocked peripherals
 
 TIM2, USART and FDCAN accept aligned 32-bit transfers at peripheral-relative byte offsets.

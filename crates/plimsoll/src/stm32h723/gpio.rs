@@ -38,7 +38,7 @@ impl core::error::Error for GpioError {}
 /// Physical pins and the input data register are outside this model.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GpioOutput {
-    latch: u16,
+    pub(super) latch: u16,
 }
 
 impl GpioOutput {
@@ -89,7 +89,7 @@ impl GpioOutput {
 
 // RM0468 §11.3. Each call is one aligned bus transaction. A CPU adapter must split
 // an unaligned instruction into actual transfers if its architecture permits that.
-fn decode(offset: u32, len: usize) -> Result<(u32, usize), GpioError> {
+pub(super) fn decode(offset: u32, len: usize) -> Result<(u32, usize), GpioError> {
     if !matches!(len, 1 | 2 | 4) {
         return Err(GpioError::Width);
     }

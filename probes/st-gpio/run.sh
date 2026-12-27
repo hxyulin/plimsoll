@@ -3,7 +3,8 @@
 set -eu
 : "${KEEL:?Set KEEL to a checkout containing crates/keel-thumb-interp}"
 arm-none-eabi-gcc --version
-probe=$PWD/probes/st-gpio
+common=$PWD/probes/st-gpio
+probe=${1:-$common}
 work=$(mktemp -d "${RAMTMP:-${TMPDIR:-/tmp}}/plimsoll-gpio.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/runner"
@@ -27,17 +28,17 @@ while read -r _ path; do
         curl --fail --silent --show-error --location --retry 2 --max-time 60 \
             "https://raw.githubusercontent.com/STMicroelectronics/$src" -o "$work/$path"
     fi
-done < "$probe/sources.sha256"
-(cd "$work" && shasum -a 256 -c "$probe/sources.sha256")
+done < "$common/sources.sha256"
+(cd "$work" && shasum -a 256 -c "$common/sources.sha256")
 
 drivers=$work/Drivers
 for opt in O0 O2; do
     image=$work/runner/probe-$opt
     arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb "-$opt" -ffunction-sections -fdata-sections \
-        -nostdlib -DSTM32H723xx -Wall -Wextra -Werror -I"$probe" \
+        -nostdlib -DSTM32H723xx -Wall -Wextra -Werror -I"$common" \
         -I"$drivers/STM32H7xx_HAL_Driver/Inc" -I"$drivers/CMSIS/Include" \
         -I"$drivers/CMSIS/Device/ST/STM32H7xx/Include" \
-        -Wl,--gc-sections -T "$probe/probe.ld" "$probe/probe.c" \
+        -Wl,--gc-sections -T "$common/probe.ld" "$probe/probe.c" \
         "$drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_gpio.c" -o "$image.elf"
     arm-none-eabi-objcopy -O binary -j .text "$image.elf" "$image.bin"
     shasum -a 256 "$image.bin"

@@ -1,12 +1,14 @@
-//! STM32H723 peripherals. The caller selects the instance and supplies its clock and reset state.
+//! STM32H723 peripherals. Each model documents its clock, reset and address inputs.
 
 mod fdcan;
 mod gpio;
+mod gpiod;
 mod tim2;
 mod usart;
 
 pub use fdcan::{CanLevel, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
+pub use gpiod::{GpioDrive, Gpiod};
 pub use tim2::Tim2;
 pub use usart::UsartTx;
 

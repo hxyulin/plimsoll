@@ -44,9 +44,17 @@ with rustc. Both run on [Keel][keel] and check the same four GPIO effects from e
 latch value. ST uses a multi-pin write where Embassy issues individual stores. Each probe
 checks its own intermediate states so a later write cannot hide a wrong earlier one.
 
+The [GPIOD startup probe](../probes/st-gpio-startup/README.md) runs the ST RCC macros and
+GPIO driver through clock enable, reset and pin configuration. The adapter supplies two
+AHB4 periods during the dummy read described in [RM0468 Rev 3 §8.5.10][rm]. It assumes
+D3 is in DRun. The [proof](../proofs/gpiod.rs) varies the elapsed clocks independently.
+Neither check measures instruction timing or physical pin levels.
+
 The [compiler comparison](../probes/flux-thumb/README.md) runs the same fixed-width Rust
-function through rustc and a Flux-to-Keel adapter. Each binary must agree with the GPIO
-model. This test excludes driver initialization, pointers and runtime support.
+function through rustc and Flux’s Thumb target. Each binary must agree with the GPIO
+model. The [Rust startup comparison](../probes/flux-gpio-startup/README.md) adds
+integer-to-pointer casts and volatile accesses. It checks the same startup contract as
+the ST probe using a separate Rust implementation.
 
 The [TIM2, USART and FDCAN checks](../crates/plimsoll/README.md) drive register transactions
 and external events directly. They exclude the board clock tree, transceiver and motor peers.

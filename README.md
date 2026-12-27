@@ -3,9 +3,10 @@
 Plimsoll is a Rust workspace for testing firmware drivers against independently specified device
 models. The first target is the STM32H723. The name comes from the load line on a ship.
 
-The [device library][devices] models GPIO output, TIM2 counting, USART driver-enable timing
-and FDCAN bus-off recovery. It has no external dependencies. Each model covers a documented
-subset of the peripheral. CPU execution, proofs and driver comparisons are optional.
+The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
+TIM2 counting, USART driver-enable timing and FDCAN bus-off recovery. It has no external dependencies.
+Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
+comparisons are optional.
 
 ## Local checks
 
@@ -27,12 +28,15 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 
 | Command | Scope |
 |---|---|
-| `just test` | Register tests for all four peripherals |
+| `just test` | Peripheral register tests |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
 | `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
+| `just prove-gpiod` | Clock delay, preload, output type and reset for every GPIOD pin |
+| `KEEL=/path/to/keel just hal-gpio-startup` | [ST HAL startup](probes/st-gpio-startup/README.md) from a gated clock through reset and pin configuration |
 | `KEEL=/path/to/keel just hal-gpio` | The STM32CubeH7 GPIO driver at two optimization levels, starting from every latch value |
 | `KEEL=/path/to/keel just embassy-gpio` | Embassy Flex operations starting from every latch value |
 | `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-thumb` | Compare one fixed-width Rust function with rustc and Flux plus Keel |
+| `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-gpio-startup` | [Rust startup](probes/flux-gpio-startup/README.md) with Flux and rustc on the same GPIOD model |
 | `just prove-tim2` | One unprescaled counter step, overflow and channel 1 compare across the full register range |
 | `just prove-usart` | Every TX and DE sample for a single byte or two contiguous bytes |
 | `just prove-fdcan` | Recovery after any partial idle sequence, one dominant gap and a final idle run |
@@ -44,7 +48,9 @@ The [ST HAL probe](probes/st-gpio/README.md) uses Arm GNU GCC. The
 needs a compatible Flux checkout. The [Rattle comparison](probes/rattle-x86/README.md) uses
 Lean and a Keel release binary. The default CI job only needs the host Rust toolchain.
 
-The probes were tested with [Keel at `810ca78e6`][tested].
+The original probes used [Keel at `810ca78e6`][tested]. The GPIOD startup, ST output,
+Embassy output and Flux comparisons also passed with
+[Keel at `a58930cf9`](https://github.com/hxyulin/keel/commit/a58930cf91c02ed5762db50ade8cfb28018b474f).
 
 [compiler]: probes/flux-thumb/README.md
 [tested]: https://github.com/hxyulin/keel/commit/810ca78e6911ea9c40bd75fcca0e38728866d376

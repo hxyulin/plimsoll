@@ -21,6 +21,10 @@ ci:
 prove-gpio:
     just _prove gpio
 
+# Prove GPIOD startup and reset across clock delays and pin selections.
+prove-gpiod:
+    just _prove gpiod
+
 # Prove one TIM2 edge for every valid 32-bit count, reload and channel 1 compare.
 prove-tim2:
     just _prove tim2
@@ -43,6 +47,14 @@ _prove model:
 # Execute the STM32CubeH7 GPIO driver with a local Keel checkout.
 hal-gpio:
     sh probes/st-gpio/run.sh
+
+# Exercise GPIOD clock enable, reset and pin configuration using STM32CubeH7.
+hal-gpio-startup:
+    sh probes/st-gpio-startup/run.sh
+
+# Run one volatile GPIO startup sequence compiled with both Flux and stock rustc.
+flux-gpio-startup:
+    sh probes/flux-gpio-startup/run.sh
 
 # Run Embassy GPIO through the same Keel adapter.
 embassy-gpio:

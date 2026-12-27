@@ -9,12 +9,10 @@ set/reset conflict and a mixed mask. This checks 393,216 cases per compiler. The
 
 ## Requirements
 
-Use [Flux](https://github.com/hxyulin/flux-lang) with its Keel pin updated for Thumb,
-including support for the `BlockCall::cold` field and the new target in exhaustive matches.
-Use the same [Keel](https://github.com/hxyulin/keel) revision for the interpreter.
-Run `cargo fetch --locked` in Flux first. The runner copies its lockfile and reads its
-Keel dependency declarations to build a temporary emitter offline. It leaves both
-checkouts unchanged.
+Use [Flux](https://github.com/hxyulin/flux-lang/tree/feat/keel-thumb2) with
+`fluxc build --target thumbv7em-none-eabi`. Build the compiler in the Flux checkout
+with `cargo build --locked --release -p flux-cli --bin fluxc`. Use the same
+[Keel](https://github.com/hxyulin/keel) revision for the interpreter.
 
 Install the `thumbv7em-none-eabihf` Rust target for the pinned host compiler.
 Put Arm GNU `objdump` and `objcopy` on PATH. From the Plimsoll root run
@@ -26,16 +24,12 @@ FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-thumb
 ## Boundary
 
 - Stock rustc builds a `no_std` library at optimization level 2 with aborting panics.
-- The [Flux adapter](compile.rs) adds a hosted entry point to reach the same function.
-  It lowers the source through Flux HIR, type checking and MIR, then extracts only the
-  exported leaf. Keel verifies this IR with its ILP32 layout and assembles it for
-  `thumbv7em-none-eabi`. This procedure is specific to the fixture. It relies on integer
-  arguments shared by both Arm procedure call variants and has no floating-point values,
-  pointers, data references, external calls or unwinding.
+- Flux compiles the same `no_std` source directly to a Thumb object with `--emit obj`.
+  The function uses only integer arguments and results shared by both Arm procedure call
+  variants. It has no floating-point values, pointers, data references or external calls.
 - Each text section must start at the function and contain no relocations. A Thumb stub
   calls it with R0 and R1, a fresh 1 KiB stack and a 512-instruction limit. The test checks
   the return marker, restored stack pointer and complete 32-bit result.
 
-This is a compiler experiment. Full Flux target selection, pointer layout, dependencies,
-interrupts and MMIO need their own checks. Both binaries use the same interpreter, so a
-shared execution error can escape detection.
+Pointer layout, dependencies, interrupts and MMIO need separate checks. Both binaries use
+the same interpreter, so a shared execution error can escape detection.
