@@ -5,7 +5,7 @@ models. The first target is the STM32H723. The name comes from the load line on 
 
 The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
 TIM2 counting, USART driver-enable timing, FDCAN bus-off recovery, interrupt arbitration,
-SysTick and full-duplex USART3 FIFOs with receive DMA. It has no external dependencies.
+SysTick and full-duplex USART3 FIFOs with receive and transmit DMA. It has no external dependencies.
 Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
 comparisons are optional.
 
@@ -35,7 +35,7 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
 | `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order, overrun, DMA cancellation and concurrent transmission |
 | `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) including full duplex, cancellation, missed wakeups and DMA errors |
-| `just prove-dma` | [DMA1 stream 0](docs/dma.md) two-byte receive block, status, error and interrupt behavior |
+| `just prove-dma` | [DMA1](docs/dma.md) receive blocks, bus errors and stream isolation |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
 | `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
 | `just prove-gpiod` | Clock delay, preload, output type and reset for every GPIOD pin |

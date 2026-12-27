@@ -81,7 +81,7 @@ SRAM slot holds TX data. Each guest stage has a 4,096-instruction limit.
   by the replacement message. The original read must still complete.
 - With one RX byte received, grant two successful TX reads and fail the third. TEIF1 sets
   and the [DMA handler][dma] panics at breakpoint 255 in exception 28. Only the two accepted
-  bytes transmit. This is a simulated bus error under the [atomic grant assumption](../../docs/dma.md).
+  bytes transmit. The simulated bus error assumes the [atomic grant assumption](../../docs/dma.md).
   No new lost wakeup appeared in these schedules.
 
 ## Scheduling and memory

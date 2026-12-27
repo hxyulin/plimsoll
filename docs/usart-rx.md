@@ -2,8 +2,8 @@
 
 [Interrupts](../crates/plimsoll/src/stm32h723/interrupts.rs) connects the
 [USART3 model](../crates/plimsoll/src/stm32h723/usart3.rs) to IRQ 39 and to
-[DMA1 stream 0](dma.md) through DMAMUX1 request 45. These are separate interrupt
-sources. DMA1 stream 0 uses IRQ 11. See [RM0468 Rev 3 Tables 7, 98 and 140][rm].
+[DMA1](dma.md) through DMAMUX1 requests 45 (RX) and 46 (TX). Each stream has its
+own IRQ. See [RM0468 Rev 3 Tables 7, 98 and 140][rm].
 
 ## Registers
 
@@ -17,7 +17,7 @@ after receiver startup. The model assumes REACK and TEACK have settled by the ne
 |---|---|---|
 | 0x00 | CR1 | FIFOEN, RE, TE, UE and the IDLE, RXFNE, TC, TXFNF and TXFE interrupt enables. Enabling requires FIFO mode. RE and TE change only while disabled. Clearing UE discards the queued data and resets flags. |
 | 0x04 | CR2 | One stop bit, no inversion or swapping. |
-| 0x08 | CR3 | DMAR, EIE and TXFTIE. DMAT, DDRE, OVRDIS and ONEBIT stay clear. |
+| 0x08 | CR3 | DMAR, DMAT, EIE and TXFTIE. DDRE, OVRDIS and ONEBIT stay clear. |
 | 0x0C, 0x2C | BRR, PRESC | 16x oversampling with a divisor of 16 through 65535 and no prescaling. Configure while disabled (§53.5.7). |
 | 0x1C | ISR | Read status without acknowledgement. RXFNE, RXFT, RXFF, IDLE, ORE, NE and FE drive the receive checks. TC, TXFNF, TXFE and TXFT drive the transmit checks. |
 | 0x20 | ICR | Write ones to clear the selected flags. Only bits 7 through 0 are accepted. Bit 5 clears TXFE and leaves RXFNE alone. |
@@ -66,7 +66,7 @@ board before relying on it.
 [ES0491 Rev 9 §§2.5.1 and 2.19][errata] cover concurrent serial DMA, SPI slave transmission,
 auto baud and one-bit sampling. The DMA model requires TRBUFF. The receiver uses fixed baud
 and majority sampling. There is no measured latency, clock drift, physical sampling, pin
-inversion, parity, break recognition, transmit DMA or cache model.
+inversion, parity, break recognition or cache model.
 
 ## Checks
 
