@@ -285,3 +285,26 @@ fn gated_startup_devices_use_their_own_register_windows_and_access_widths() {
     assert_eq!(soc.read16(0x5802_4401), Err(RegisterError::Access));
     assert_eq!(soc.read32(0x4002_0840), Err(RegisterError::Access));
 }
+
+#[test]
+fn i2c1_routes_events_to_irq_31_and_errors_to_irq_32() {
+    let mut soc = Stm32h723::new(0);
+    soc.write32(0x5802_44e8, 1 << 21).unwrap(); // I2C1EN
+    soc.write32(0xe000_e100, 1 << 31).unwrap(); // NVIC enable IRQ 31 (I2C1_EV)
+    soc.write32(0xe000_e104, 1 << 0).unwrap(); // NVIC enable IRQ 32 (I2C1_ER)
+    soc.write32(0x4000_5400, 0x91).unwrap(); // PE | NACKIE | ERRIE
+
+    soc.i2c.inject_bus_error();
+    assert_eq!(soc.select(false), Some(Exception::External(32)));
+    assert_eq!(soc.read32(0xe000_e200), Ok(0));
+    assert_eq!(soc.read32(0xe000_e204), Ok(1));
+    soc.write32(0x4000_541c, 1 << 8).unwrap(); // BERRCF
+    soc.write32(0xe000_e284, 1).unwrap(); // clear NVIC pending IRQ 32
+    assert_eq!(soc.select(false), None);
+
+    // Address NACK on NoTarget raises NACKF -> I2C1_EV (IRQ 31), not I2C1_ER (IRQ 32).
+    soc.write32(0x4000_5404, 0x0201_206c).unwrap();
+    assert_eq!(soc.select(false), Some(Exception::External(31)));
+    assert_eq!(soc.read32(0xe000_e200), Ok(1 << 31));
+    assert_eq!(soc.read32(0xe000_e204), Ok(0));
+}

@@ -118,12 +118,20 @@ impl<T: I2cTarget> I2c<T> {
         &mut self.target
     }
 
+    /// Whether an event interrupt (`I2C1_EV`, IRQ 31) is pending (`TXIS`/`RXNE`/`NACKF`/`STOPF`/`TC`/`TCR`).
+    pub fn event_interrupt_pending(&self) -> bool {
+        let f = self.effective_flags();
+        f & self.cr1 & (TXIS | RXNE | NACKF | STOPF | TC) != 0 || f & TCR != 0 && self.cr1 & TC != 0
+    }
+
+    /// Whether an error interrupt (`I2C1_ER`, IRQ 32) is pending (`BERR`/`ARLO` gated by `ERRIE`).
+    pub fn error_interrupt_pending(&self) -> bool {
+        self.effective_flags() & (BERR | ARLO) != 0 && self.cr1 & ERRIE != 0
+    }
+
     /// Whether any modeled status flag has its interrupt enabled (TCIE gates TC/TCR, ERRIE gates BERR/ARLO).
     pub fn interrupt_pending(&self) -> bool {
-        let f = self.effective_flags();
-        f & self.cr1 & (TXIS | RXNE | NACKF | STOPF | TC) != 0
-            || f & TCR != 0 && self.cr1 & TC != 0
-            || f & (BERR | ARLO) != 0 && self.cr1 & ERRIE != 0
+        self.event_interrupt_pending() || self.error_interrupt_pending()
     }
 
     /// Read a word. Reading RXDR consumes one byte.

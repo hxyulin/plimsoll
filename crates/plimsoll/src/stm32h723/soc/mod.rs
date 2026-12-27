@@ -572,7 +572,8 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
         for (i, irq) in [35, 36, 51].into_iter().enumerate() {
             levels[irq] = self.active(SPI[i]) && self.spi[i].interrupt_pending()
         }
-        levels[31] = self.active(I2C) && self.i2c.interrupt_pending();
+        levels[31] = self.active(I2C) && self.i2c.event_interrupt_pending();
+        levels[32] = self.active(I2C) && self.i2c.error_interrupt_pending();
         levels[92] = self.active(OSPI) && self.octospi.interrupt_pending();
         levels[77] = self.active(USB) && self.usb.irq_asserted();
         levels[28] = self.active(TIM2) && self.tim2.interrupt_pending();
@@ -588,7 +589,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
             levels[irq] = self.active(PWM[i].0) && self.pwm[i].interrupt_pending()
         }
         let fixed = [
-            6, 7, 8, 9, 10, 18, 23, 25, 27, 28, 29, 31, 35, 36, 40, 43, 50, 51, 77, 80, 92,
+            6, 7, 8, 9, 10, 18, 23, 25, 27, 28, 29, 31, 32, 35, 36, 40, 43, 50, 51, 77, 80, 92,
         ];
         for irq in fixed
             .into_iter()
