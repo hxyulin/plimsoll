@@ -237,11 +237,26 @@ fn the_supply_must_be_configured_before_switching_and_a_disabled_output_cannot_d
 #[test]
 fn flash_latency_and_pll_bounds_follow_rm0468_tables() {
     let mut r = Rcc::new(24_000_000);
-    // Reset defaults: VOS3, 64 MHz HCLK (> 45 MHz) -> requires LATENCY>=1, WRHIGHFREQ>=1.
+    // Reset defaults: VOS3, 64 MHz HCLK (> 35 MHz, <= 70 MHz) -> requires LATENCY>=1, WRHIGHFREQ>=1.
     assert_eq!(r.vos_level(), 3);
     assert_eq!(r.check_flash_acr(0x00), Err(RegisterError::State));
     assert_eq!(r.check_flash_acr(0x11), Ok(()));
     assert_eq!(r.check_flash_acr(0x37), Ok(()));
+
+    // VOS3 boundary checks from RM0468 Table 16 (p. 161): 35 / 70 / 85 MHz.
+    let mut v3_40 = Rcc::new(40_000_000);
+    v3_40.write32(0x40c, 2).unwrap();
+    v3_40.write32(0, 0x10001).unwrap();
+    v3_40.write32(0x10, 2).unwrap();
+    assert_eq!(v3_40.check_flash_acr(0x00), Err(RegisterError::State));
+    assert_eq!(v3_40.check_flash_acr(0x11), Ok(()));
+
+    let mut v3_80 = Rcc::new(80_000_000);
+    v3_80.write32(0x40c, 2).unwrap();
+    v3_80.write32(0, 0x10001).unwrap();
+    v3_80.write32(0x10, 2).unwrap();
+    assert_eq!(v3_80.check_flash_acr(0x11), Err(RegisterError::State));
+    assert_eq!(v3_80.check_flash_acr(0x22), Ok(()));
 
     // DM-MC02-style 520 MHz SYSCLK / 260 MHz HCLK at VOS0 (24 MHz HSE / 3 * 65 = 520 MHz).
     r.write32(0x40c, 2).unwrap(); // LDOEN
@@ -257,7 +272,7 @@ fn flash_latency_and_pll_bounds_follow_rm0468_tables() {
     r.write32(0x10, 3).unwrap(); // SW = PLL1
     assert_eq!(r.hclk_hz(), 260_000_000);
 
-    // RM0468 Table 17 VOS0 at 260 MHz (> 210 MHz) requires LATENCY >= 3 and WRHIGHFREQ >= 3.
+    // RM0468 Table 16 VOS0 at 260 MHz (> 210 MHz) requires LATENCY >= 3 and WRHIGHFREQ >= 3.
     assert_eq!(r.check_flash_acr(0x33), Ok(()));
     assert_eq!(r.check_flash_acr(0x23), Err(RegisterError::State));
     assert_eq!(r.check_flash_acr(0x32), Err(RegisterError::State));

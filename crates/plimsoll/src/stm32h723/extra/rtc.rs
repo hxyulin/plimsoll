@@ -1,8 +1,8 @@
 //! RM0468 Rev 3 §§51.4.4–9, 51.4.15, 51.6, 51.7.1–10, 51.7.16 and 51.7.20.
 //! Serialized clock and bus inputs omit the races in ES0491 Rev 9 §2.17.
 
+use super::super::{Rcc, RtcBackup};
 use super::RegisterError;
-use crate::stm32h723::{Rcc, RtcBackup};
 
 const INIT: u32 = 1 << 7;
 const INITF: u32 = 1 << 6;

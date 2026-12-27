@@ -130,7 +130,7 @@ impl Rcc {
     }
 
     /// Verify `FLASH_ACR.{LATENCY, WRHIGHFREQ}` against current `HCLK` (`AXI`) frequency and
-    /// voltage scale per STM32H723 RM0468 Rev 3 Table 17 (§4.3.8).
+    /// voltage scale per STM32H723 RM0468 Rev 3 Table 16 (§4.3.8, p. 161).
     ///
     /// # Errors
     /// Returns [`RegisterError::State`] if `HCLK` exceeds the active VOS ceiling or if `LATENCY`
@@ -173,7 +173,13 @@ impl Rcc {
                 (150_000_000u64, l, w)
             }
             _ => {
-                let (l, w) = if hclk <= 45_000_000 { (0, 0) } else { (1, 1) };
+                let (l, w) = if hclk <= 35_000_000 {
+                    (0, 0)
+                } else if hclk <= 70_000_000 {
+                    (1, 1)
+                } else {
+                    (2, 2)
+                };
                 (85_000_000u64, l, w)
             }
         };
