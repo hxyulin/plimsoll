@@ -8,6 +8,15 @@ const OVER8: u32 = 1 << 15;
 const DEM: u32 = 1 << 14;
 const DEP: u32 = 1 << 15;
 
+// Bit periods remaining after the current one. Lead time and stop both idle high.
+pub(super) fn frame_high(byte: u8, remaining: u32, bit_samples: u32) -> bool {
+    match (remaining - 1) / bit_samples {
+        9 => false,
+        bit @ 1..=8 => byte & (1 << (8 - bit)) != 0,
+        _ => true,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -117,12 +126,7 @@ impl UsartTx {
         let Phase::Sending { byte, remaining } = self.phase else {
             return Some(true);
         };
-        // Bit periods remaining after the current one. Lead time and stop both idle high.
-        Some(match (remaining - 1) / self.bit_samples() {
-            9 => false,
-            bit @ 1..=8 => byte & (1 << (8 - bit)) != 0,
-            _ => true,
-        })
+        Some(frame_high(byte, remaining, self.bit_samples()))
     }
 
     /// Level at the DE signal, or `None` if the driver-enable function is disabled.

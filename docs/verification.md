@@ -66,8 +66,9 @@ and uses explicit clock and request inputs. There is no timing or bus bandwidth 
 The [Embassy USART3 probe](../probes/embassy-usart/README.md) executes the driver's
 receive futures and both handlers. It enumerates single framing errors during the first poll
 and separately reproduces a reserved register write, stale data after overrun and a DMA panic.
-The [receiver model](usart-rx.md) has independent FIFO and cancellation proofs. A passing
-replay means the recorded outcomes still reproduce, including the failures.
+It also runs a DMA read and a transmit flush together and cancels either one.
+The [USART3 model](usart-rx.md) has independent FIFO, cancellation and full-duplex proofs. A
+passing replay means the recorded outcomes still reproduce, including the failures.
 
 The [TIM2, USART transmit and FDCAN checks](../crates/plimsoll/README.md) use register
 transactions and external events. They exclude the board clock tree, transceiver and motor peers.

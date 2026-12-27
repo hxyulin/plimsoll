@@ -12,6 +12,9 @@ path = "guest.rs"
 test = false
 bench = false
 
+[features]
+duplex = []
+
 [dependencies]
 cortex-m = { version = "=0.7.10", features = ["critical-section-single-core"] }
 embassy-stm32 = { version = "=0.6.0", default-features = false, features = ["stm32h723vg"] }

@@ -153,3 +153,137 @@ fn clearing_tx_flags_leaves_the_receive_interrupt_active_until_rdr_is_empty() {
     io.complete(Exception::External(39)).unwrap();
     assert_eq!(io.select(false), None);
 }
+
+fn duplex() -> Interrupts {
+    let mut io = Interrupts::default();
+    write(&mut io, 0x4000_480c, 64);
+    write(&mut io, 0x4000_4800, 0x2000_000d);
+    write(&mut io, 0xe000_e104, 1 << 7);
+    io
+}
+
+#[test]
+fn the_two_directions_share_irq_39_but_acknowledge_independently() {
+    let mut io = duplex();
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0060_0000, 0x0060_0000);
+    io.write(0x4000_4828, &[0x51]).unwrap();
+    write(&mut io, 0x4000_4800, 0x2000_005d);
+    io.usart3_input(RxEvent::Byte(0xfa)).unwrap();
+    io.advance_usart3_tx(159).unwrap();
+    assert_eq!(io.select(false), None);
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0080_0040, 0x0080_0000);
+    io.usart3_input(RxEvent::Idle).unwrap();
+    io.advance_usart3_tx(1).unwrap();
+
+    for (first, second) in [(0x10, 0x40), (0x40, 0x10)] {
+        let mut branch = io.clone();
+        let irq = Exception::External(39);
+        assert_eq!(branch.select(false), Some((irq, 0xdc)));
+        branch.accept(irq, false).unwrap();
+        write(&mut branch, 0x4000_4820, first);
+        assert_eq!(word(&mut branch, 0x4000_481c) & 0x50, second);
+        branch.complete(irq).unwrap();
+        assert_eq!(branch.select(false), Some((irq, 0xdc)));
+        branch.accept(irq, false).unwrap();
+        write(&mut branch, 0x4000_4820, second);
+        branch.complete(irq).unwrap();
+        assert_eq!(branch.select(false), None);
+        assert_eq!(word(&mut branch, 0x4000_4824), 0xfa);
+    }
+}
+
+#[test]
+fn the_transmit_fifo_has_sixteen_places_in_addition_to_the_shift_register() {
+    let mut io = duplex();
+    for count in 1_u8..=17 {
+        io.write(0x4000_4828, &[count]).unwrap();
+        let status = word(&mut io, 0x4000_481c);
+        assert_eq!(status & 0x40, 0);
+        assert_eq!(status & (1 << 23) != 0, count == 1);
+        assert_eq!(status & (1 << 27) != 0, count <= 15);
+        assert_eq!(status & 0x80 != 0, count <= 16);
+    }
+    let full = io.clone();
+    assert_eq!(io.write(0x4000_4828, &[18]), Err(RegisterError::State));
+    assert_eq!(io, full);
+
+    for byte in 1_u32..=18 {
+        // Start, eight data bits least significant first, then one stop bit.
+        let frame = (byte << 1) | 0x200;
+        for bit in 0..10 {
+            assert_eq!(io.usart3_tx_high(), Some(frame & (1 << bit) != 0));
+            assert_eq!(word(&mut io, 0x4000_481c) & 0x40, 0);
+            io.advance_usart3_tx(16).unwrap();
+        }
+        if byte == 1 {
+            io.write(0x4000_4828, &18_u16.to_le_bytes()).unwrap();
+        }
+    }
+    assert_eq!(io.usart3_tx_high(), Some(true));
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0880_00c0, 0x0880_00c0);
+    write(&mut io, 0x4000_4820, 0x60);
+    io.advance_usart3_tx(u32::MAX).unwrap();
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0080_0040, 0);
+    write(&mut io, 0x4000_4828, 0x73);
+    write(&mut io, 0x4000_4828, 0x67);
+    io.advance_usart3_tx(319).unwrap();
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0080_0040, 0x0080_0000);
+    io.advance_usart3_tx(u32::MAX).unwrap();
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0080_0040, 0x0080_0040);
+}
+
+#[test]
+fn unsupported_transmit_writes_leave_the_entire_port_unchanged() {
+    let mut io = receiver();
+    let before = io.clone();
+    assert_eq!(io.write(0x4000_4828, &[3]), Err(RegisterError::State));
+    assert_eq!(io, before);
+    let mut io = duplex();
+    write(&mut io, 0x4000_4828, 0xaa);
+    let before = io.clone();
+    assert_eq!(io.write(0x4000_4828, &[0; 3]), Err(RegisterError::Access));
+    assert_eq!(
+        io.write(0x4000_4828, &[0, 1]),
+        Err(RegisterError::Configuration)
+    );
+    assert_eq!(
+        io.write(0x4000_4800, &0x2000_0005u32.to_le_bytes()),
+        Err(RegisterError::State)
+    );
+    assert_eq!(io, before);
+}
+
+// Assumes a cleared TXFE stays clear while the FIFO is empty. The manual does not say.
+#[test]
+fn software_clearing_txfe_withholds_tc_until_a_new_write() {
+    let mut io = duplex();
+    write(&mut io, 0x4000_4828, 0xf0);
+    io.advance_usart3_tx(159).unwrap();
+    write(&mut io, 0x4000_4820, 1 << 5);
+    io.advance_usart3_tx(1).unwrap();
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0080_0040, 0);
+    write(&mut io, 0x4000_4828, 0xeb);
+    io.advance_usart3_tx(160).unwrap();
+    assert_eq!(word(&mut io, 0x4000_481c) & 0x0080_0040, 0x0080_0040);
+}
+
+#[test]
+fn fifo_interrupts_follow_each_threshold_as_queued_bytes_drain() {
+    for (cr1, cr3, frames) in [
+        (0x80, 0, 1),
+        (0, 1 << 23, 2),
+        (1 << 30, 0, 16),
+        (0x40, 0, 17),
+    ] {
+        let mut io = duplex();
+        for byte in 0..17 {
+            write(&mut io, 0x4000_4828, byte);
+        }
+        write(&mut io, 0x4000_4800, 0x2000_000d | cr1);
+        write(&mut io, 0x4000_4808, cr3);
+        io.advance_usart3_tx(160 * frames - 1).unwrap();
+        assert_eq!(io.select(false), None);
+        io.advance_usart3_tx(1).unwrap();
+        assert_eq!(io.select(false), Some((Exception::External(39), 0xdc)));
+    }
+}

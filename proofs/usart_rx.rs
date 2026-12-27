@@ -1,4 +1,4 @@
-//! RM0468 Rev 3 §§53.5.4, 53.5.6, 53.5.19 and 53.8.9. One FIFO fill, drain and wrap.
+//! RM0468 Rev 3 §§53.5.4–6, 53.5.19 and 53.8.9. FIFO order, cancellation and full duplex.
 #![forbid(unsafe_code)]
 
 #[path = "../crates/plimsoll/src/lib.rs"]
@@ -74,4 +74,35 @@ fn a_cancelled_stream_cannot_steal_the_next_character_or_modify_its_buffer() {
     assert_eq!(read(&mut io, 0x4000_4824), u32::from(b));
     assert_eq!(memory, [if take_first { a } else { before[0] }, before[1]]);
     assert_eq!(read(&mut io, 0x4002_0014), 2 - u32::from(take_first));
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn receiving_and_clearing_idle_preserves_every_tx_sample_and_completion() {
+    let mut io = Interrupts::default();
+    let first: u8 = kani::any();
+    let second: u8 = kani::any();
+    let received: u8 = kani::any();
+    let at: u32 = kani::any();
+    write(&mut io, 0x4000_480c, 64);
+    write(&mut io, 0x4000_4800, 0x2000_000d);
+    write(&mut io, 0x4000_4828, first.into());
+    write(&mut io, 0x4000_4828, second.into());
+    io.advance_usart3_tx(at).unwrap();
+
+    io.usart3_input(RxEvent::Byte(received)).unwrap();
+    io.usart3_input(RxEvent::Idle).unwrap();
+    assert_eq!(read(&mut io, 0x4000_481c) & 0x30, 0x30);
+    write(&mut io, 0x4000_4820, 0x10);
+    assert_eq!(read(&mut io, 0x4000_4824), u32::from(received));
+
+    let frames = (1 << 19) | (u32::from(second) << 11) | (1 << 9) | (u32::from(first) << 1);
+    let expected = at >= 320 || frames & (1 << (at / 16)) != 0;
+    assert_eq!(io.usart3_tx_high(), Some(expected));
+    let status = read(&mut io, 0x4000_481c);
+    assert_eq!(status & (1 << 23) != 0, at >= 160);
+    assert_eq!(status & 0x40 != 0, at >= 320);
+    assert_eq!(status & 0x30, 0);
+    io.advance_usart3_tx(320_u32.saturating_sub(at)).unwrap();
+    assert_eq!(read(&mut io, 0x4000_481c) & 0x40, 0x40);
 }

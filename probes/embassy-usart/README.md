@@ -1,10 +1,11 @@
-# Embassy USART3 and DMA receive replay
+# Embassy USART3 and DMA replay
 
 Run `KEEL=/path/to/keel just embassy-usart` from the repository root with the pinned
 Rust toolchain, the `thumbv7em-none-eabihf` target, shasum and [Keel with MOV to PC][keel].
 The [runner](run.sh) builds a [standalone Rust guest](guest.rs) from its locked dependencies
 with LTO, overflow checks, one codegen unit and release optimization levels `s` and `3`.
-It prints the compiler version and both image digests. This simulation image assumes host
+The `duplex` feature selects the [full-duplex schedules](duplex.rs) in a separate image.
+It prints the compiler version and the four image digests. This simulation image assumes host
 initialization and contains test breakpoints. Never flash it.
 
 **A passing replay reproduces known failures in embassy-stm32 0.6.0.** The [host](driver.rs)
@@ -35,6 +36,34 @@ those behaviors warrants review. The driver and its interrupt handlers are unmod
   three bytes, framing and noise after one byte, and cancellation after zero through four
   bytes all permit a clean next transfer. Cancellation also supplies a late character
   before rearming. The previous buffer and its guard bytes must stay unchanged.
+
+- An idle gap that ends between the DMAR readback and the idle setup is cleared unseen. The
+  first byte of one message and the first byte of the next come back as one two-byte read.
+
+## Full duplex
+
+One task holds a pending `flush()` and a pending four-byte DMA read on the two halves of a
+split `Uart`. Two TX bytes are in flight and one RX byte has arrived.
+
+- **Polling the read first can hang `flush()`.** The [interrupt handler][irq] disables TCIE and
+  wakes both futures. The read's poll [copies ISR into ICR][poll], which clears TC. The flush
+  then sees TC clear with its interrupt disabled. `read_until_idle` loses it when IDLE and TC
+  arrive together. `read` loses it from TC alone. Polling `flush()` first completes both.
+  [Embassy #7412][tc-fix] fixes this. In a control build that preserved TC and in one of
+  upstream `81c866f`, both orders completed for both methods.
+- Cancelling either future after any of the 321 TX sample positions and zero to four RX bytes
+  lets the other finish. Both halves then complete a new transfer.
+- The host also delivers TC, a byte, or a byte and an idle gap before each instruction of the
+  cancelled read's cleanup, which is 240 boundaries at `s` and 230 at `3`. A byte lands either
+  in the buffer before the transfer stops or in the FIFO. Dropping `flush()` runs no cleanup
+  code, so that window is two boundaries.
+- A cancelled `flush()` leaves TCIE set. The original transmission still wakes the task once.
+
+The cancellation checks describe 0.6.0, which discards a byte that arrives between reads. Since
+[Embassy #7430](https://github.com/embassy-rs/embassy/pull/7430) the next read returns it.
+
+As a check on the cleanup sweep, a scratch copy of Embassy cleared TC only if it was set during
+cleanup. The sweep failed and the other tests passed.
 
 ## Scheduling and memory
 
@@ -78,8 +107,8 @@ registers are backed. The fixture stores configuration and assumes ready signals
 between accesses. It does not verify reset pulses, oscillator timing or the full clock tree
 ([RM0468 Rev 3 §§4.9, 6.8, 8.7, 12.4.26 and DBGMCU_CR][rm]).
 
-The host checks PD9 AF7 ([DS13313 Rev 5 Table 8][ds]), peripheral clocks, 1 Mbaud 8N1
-configuration and memory effects. The [USART3 receiver](../../docs/usart-rx.md),
+The host checks PD9 and PD8 AF7 ([DS13313 Rev 5 Table 8][ds]), peripheral clocks, 1 Mbaud 8N1
+configuration and memory effects. The [USART3 model](../../docs/usart-rx.md),
 [DMA](../../docs/dma.md) and [NVIC](../../docs/nvic.md) use separate register models.
 The run assumes immediate interrupt delivery when eligible and explicit DMA service.
 It does not establish behavior for other USARTs, line formats, executors or silicon revisions.
@@ -89,6 +118,8 @@ No board capture was used.
 [clear]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L2098-L2102
 [arm]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L819-L881
 [irq]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L41-L85
+[poll]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/usart/mod.rs#L874-L881
+[tc-fix]: https://github.com/embassy-rs/embassy/pull/7412
 [dma]: https://github.com/embassy-rs/embassy/blob/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/embassy-stm32/src/dma/dma_bdma.rs#L15-L38
 [rm]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf
 [icr]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf#page=2138

@@ -1,7 +1,7 @@
 //! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
 //! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
 
-use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart_rx::Usart3Rx};
+use super::{Dma1Stream0, Exception, Nvic, RegisterError, RxEvent, SysTick, usart3::Usart3};
 
 const VTOR: u32 = 0xe000_ed08;
 const USART3_IRQ: u16 = 39;
@@ -16,7 +16,7 @@ pub struct Interrupts {
     nvic: Nvic,
     systick: SysTick,
     dma: Dma1Stream0,
-    rx: Usart3Rx,
+    usart: Usart3,
 }
 
 impl Interrupts {
@@ -33,7 +33,7 @@ impl Interrupts {
                 Ok(())
             }
             0x4000_4800..=0x4000_4bff => {
-                self.rx.read(addr, dst)?;
+                self.usart.read(addr, dst)?;
                 self.sample_usart()
             }
             0xe000_e010..=0xe000_e01f => self.systick.read(addr, dst),
@@ -60,7 +60,7 @@ impl Interrupts {
                 Ok(())
             }
             0x4000_4800..=0x4000_4bff => {
-                self.rx.write(addr, src)?;
+                self.usart.write(addr, src)?;
                 self.sample_usart()
             }
             0xe000_e010..=0xe000_e01f => self.systick.write(addr, src),
@@ -89,18 +89,34 @@ impl Interrupts {
         Ok(())
     }
 
+    /// Observe the USART3 TX pin before external routing, or `None` when disabled.
+    pub fn usart3_tx_high(&self) -> Option<bool> {
+        self.usart.tx_high()
+    }
+
+    /// Advance USART3 transmission by sixteenths of a bit, independent of RX and CPU time.
+    /// The caller supplies elapsed samples after transmitter startup.
+    ///
+    /// # Errors
+    ///
+    /// Propagates failure to sample the shared USART3 interrupt line.
+    pub fn advance_usart3_tx(&mut self, samples: u32) -> Result<(), RegisterError> {
+        self.usart.advance_tx(samples);
+        self.sample_usart()
+    }
+
     /// Supply one completed USART3 line event. DMA service is a separate bus operation.
     ///
     /// # Errors
     ///
     /// Rejects a disabled receiver and error inputs outside DMA reception.
     pub fn usart3_input(&mut self, event: RxEvent) -> Result<(), RegisterError> {
-        self.rx.input(event)?;
+        self.usart.input(event)?;
         self.sample_usart()
     }
 
     fn sample_usart(&mut self) -> Result<(), RegisterError> {
-        self.nvic.set_level(USART3_IRQ, self.rx.irq_asserted())
+        self.nvic.set_level(USART3_IRQ, self.usart.irq_asserted())
     }
 
     /// Service at most one pending receive request. Acknowledgement consumes the
@@ -113,12 +129,12 @@ impl Interrupts {
         &mut self,
         write: impl FnOnce(u32, u8) -> bool,
     ) -> Result<bool, RegisterError> {
-        let Some(byte) = self.rx.request() else {
+        let Some(byte) = self.usart.request() else {
             return Ok(false);
         };
         let acknowledged = self.usart3_rx(byte, write)?;
         if acknowledged {
-            self.rx.pop();
+            self.usart.pop();
             self.sample_usart()?;
         }
         Ok(acknowledged)

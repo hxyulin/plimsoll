@@ -5,7 +5,7 @@ models. The first target is the STM32H723. The name comes from the load line on 
 
 The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
 TIM2 counting, USART driver-enable timing, FDCAN bus-off recovery, interrupt arbitration,
-SysTick and USART3 FIFO reception with DMA. It has no external dependencies.
+SysTick and full-duplex USART3 FIFOs with receive DMA. It has no external dependencies.
 Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
 comparisons are optional.
 
@@ -33,8 +33,8 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `KEEL=/path/to/keel just interrupts` | [CMSIS guest](probes/interrupts/README.md) with relocated vectors, nested handlers and DMA fault recovery |
 | `just prove-nvic` | [NVIC](docs/nvic.md) preemption and return for DMA and SysTick under all priority groupings |
 | `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
-| `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order through overrun and cancellation of a DMA transfer |
-| `KEEL=/path/to/keel just embassy-usart` | [Embassy receive replay](probes/embassy-usart/README.md) including cancellation, missed wakeups and DMA errors |
+| `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order, overrun, DMA cancellation and concurrent transmission |
+| `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) including full duplex, cancellation, missed wakeups and DMA errors |
 | `just prove-dma` | [DMA1 stream 0](docs/dma.md) two-byte receive block, status, error and interrupt behavior |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
 | `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
@@ -66,6 +66,22 @@ Embassy output and Flux comparisons also passed with
 [tested]: https://github.com/hxyulin/keel/commit/810ca78e6911ea9c40bd75fcca0e38728866d376
 
 [devices]: crates/plimsoll/README.md
+
+## Driver bugs reproduced
+
+The [Embassy USART replay](probes/embassy-usart/README.md) reproduces each of these with
+unmodified embassy-stm32 0.6.0 in simulation. None has been confirmed on a board.
+
+| Behavior in embassy-stm32 0.6.0 | Upstream |
+|---|---|
+| A pending DMA read polled before `flush()` clears TC and the flush never completes | Fixed by [#7412](https://github.com/embassy-rs/embassy/pull/7412) |
+| A framing error while `read_until_idle` starts leaves the read pending | Reproduced at [`81c866f`][embassy-main] |
+| An idle gap while `read_until_idle` starts is lost and two messages merge | Reproduced at [`81c866f`][embassy-main] |
+| A read after `Overrun` returns bytes from the old packet | Later versions not tested |
+| A failed DMA memory write panics in the interrupt handler | Same code at [`81c866f`][embassy-main] |
+| Status bits are copied into reserved interrupt-clear bits | Same code at [`81c866f`][embassy-main] |
+
+[embassy-main]: https://github.com/embassy-rs/embassy/commit/81c866f661da0733c8bd2dcdc169420f9256dc60
 
 ## How it fits together
 

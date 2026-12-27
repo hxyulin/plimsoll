@@ -8,11 +8,16 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/runner"
 
 rustc --version
-for opt in s 3; do
-    image="$work/runner/usart-$opt.bin"
-    CARGO_PROFILE_RELEASE_OPT_LEVEL=$opt cargo rustc --manifest-path "$probe/Cargo.toml" \
+build() {
+    image="$work/runner/$1-$2.bin"
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=$2 cargo rustc --manifest-path "$probe/Cargo.toml" \
+        --features "$3" \
         --locked --release --target thumbv7em-none-eabihf -- -C link-arg="-T$probe/probe.ld" \
         -C link-arg=--oformat=binary --emit="link=$image"
     shasum -a 256 "$image"
+}
+for opt in s 3; do
+    build usart "$opt" ""
+    build duplex "$opt" duplex
 done
 sh probes/keel/run.sh "$probe" "$work"

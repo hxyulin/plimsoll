@@ -45,7 +45,7 @@ prove-tim2:
 prove-usart:
     just _prove usart
 
-# Check USART3 FIFO order, overrun and cancellation of a DMA receive.
+# Check USART3 FIFO order, overrun, DMA cancellation and concurrent transmission.
 prove-usart-rx:
     just _prove usart_rx
 

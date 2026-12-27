@@ -8,6 +8,7 @@ const DTCM: u32 = 0x2000_0000;
 const STACK_TOP: u32 = DTCM + 0x8000;
 const MARKER: u32 = DTCM + 0x3f00;
 const SRAM: u32 = 0x3000_0000;
+const CR1: u32 = 0x4000_4800;
 const CR3: u32 = 0x4000_4808;
 const ISR: u32 = 0x4000_481c;
 const ICR: u32 = 0x4000_4820;
@@ -30,7 +31,9 @@ enum Case {
     FailedWrite,
     BeforeCheck,
     AfterCheck,
+    IdleDuringSetup,
     EarlyCompletion,
+    Duplex,
 }
 
 // Startup fixture only. The power and oscillator ready flags settle between transactions.
@@ -128,7 +131,12 @@ impl Bus for Board<'_> {
             // rejection separately. Subsequent experiments assume those writes have no effect.
             assert_eq!(self.io.write(addr, src), Err(RegisterError::Configuration));
             self.reserved |= word(src) & !0xff;
-            assert_eq!(self.reserved & !0x0dc0_0000, 0);
+            let allowed = if self.case == Case::Duplex {
+                0x0de0_0000 // Also TEACK.
+            } else {
+                0x0dc0_0000
+            };
+            assert_eq!(self.reserved & !allowed, 0);
             if self.case == Case::Strict {
                 return Err(Fault::Write(addr));
             }
@@ -214,7 +222,13 @@ impl<'a> Board<'a> {
         assert_eq!(self.reg(0x5802_4490) & (1 << 18), 0);
         assert_eq!(self.reg(0x5802_0c00) >> 18 & 3, 2);
         assert_eq!(self.reg(0x5802_0c24) >> 4 & 15, 7); // PD9 AF7
-        assert_eq!(self.reg(0x4000_4800), 0x2000_0005);
+        if self.case == Case::Duplex {
+            assert_eq!(self.reg(0x5802_0c00) >> 16 & 3, 2);
+            assert_eq!(self.reg(0x5802_0c24) & 15, 7); // PD8 AF7
+            assert_eq!(self.reg(CR1), 0x2000_000d);
+        } else {
+            assert_eq!(self.reg(CR1), 0x2000_0005);
+        }
         assert_eq!(self.reg(0x4000_480c), 64); // 1 Mbaud at 16x
         assert_eq!(self.reg(0x4000_482c), 0);
     }
@@ -243,6 +257,15 @@ impl<'a> Board<'a> {
 
     fn stimulus(&mut self) {
         assert_eq!(self.reg(STREAM) & 0x0010_051d, 0x0010_0415);
+        if self.case == Case::IdleDuringSetup {
+            // The CPU resumed after a full idle gap, but no read has completed.
+            assert_eq!(self.reg(NDTR), 3);
+            assert_eq!(self.reg(ISR) & 0x10, 0);
+            assert!(self.handlers.is_empty());
+            self.send(&FIRST[1..2]);
+            self.io.usart3_input(RxEvent::Idle).unwrap();
+            return;
+        }
         assert_eq!(self.reg(NDTR), 4);
         match self.case {
             Case::Full => self.send(&FIRST),
@@ -287,6 +310,7 @@ impl<'a> Board<'a> {
         let (bytes, result) = match self.case {
             Case::Full | Case::EarlyCompletion => (4, 4),
             Case::Idle(n) => (n, n as u32),
+            Case::IdleDuringSetup => (2, 2),
             Case::Cancel(n) => (n, 10),
             Case::Framing => (1, 11),
             Case::BeforeCheck => (0, 11),
@@ -440,6 +464,11 @@ fn replay(flash: &[u8], case: Case) -> u32 {
                 if case == boundary {
                     board.io.usart3_input(RxEvent::FramingError).unwrap();
                     injected = true;
+                } else if case == Case::IdleDuringSetup && boundary == Case::AfterCheck {
+                    board.send(&FIRST[..1]);
+                    board.io.usart3_input(RxEvent::Idle).unwrap();
+                    assert_ne!(board.reg(ISR) & 0x10, 0);
+                    injected = true;
                 } else if case == Case::EarlyCompletion {
                     board.send(&FIRST);
                     injected = true;
@@ -503,10 +532,14 @@ fn embassy_usart_and_dma() {
             Case::Overrun,
             Case::BeforeCheck,
             Case::AfterCheck,
+            Case::IdleDuringSetup,
             Case::EarlyCompletion,
         ] {
             peak = peak.max(replay(&flash, case));
-            if matches!(case, Case::FailedWrite | Case::Overrun | Case::AfterCheck) {
+            if matches!(
+                case,
+                Case::FailedWrite | Case::Overrun | Case::AfterCheck | Case::IdleDuringSetup
+            ) {
                 println!("opt={opt} reproduced {case:?}");
             }
         }
@@ -517,5 +550,268 @@ fn embassy_usart_and_dma() {
             flash.len(),
             word(&flash[1020..1024])
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Schedule {
+    RxFirst,
+    TxFirst,
+    CancelRead,
+    CancelFlush,
+    FixedRxFirst,
+    FixedTxFirst,
+    LateFlushWake,
+}
+
+impl Board<'_> {
+    // Each stage ends at a guest marker or the final success breakpoint.
+    fn expect_stage(&mut self, cpu: &mut Cpu, expected: Option<u32>) {
+        for _ in 0..4096 {
+            let stop = self
+                .step(cpu)
+                .unwrap_or_else(|e| panic!("PC {:#x}: {e}", cpu.pc()));
+            observed_stack(cpu);
+            if let Some(reason) = stop {
+                assert_eq!(reason, 42, "expected {expected:?} at {:#x}", cpu.pc());
+                assert_eq!(expected, None);
+                assert_eq!(cpu.ipsr(), 0);
+                return;
+            }
+            if let Some(marker) = self.marker.take() {
+                assert_eq!(cpu.ipsr(), 0);
+                assert_eq!(Some(marker), expected, "handlers {:?}", self.handlers);
+                return;
+            }
+        }
+        panic!("waiting for {expected:?} at {:#x}", cpu.pc());
+    }
+
+    fn check_tx(&mut self, bytes: &[u8], samples: std::ops::Range<usize>) {
+        for sample in samples {
+            let frame = (u16::from(bytes[sample / 160]) << 1) | 0x200;
+            let high = frame & (1 << (sample / 16 % 10)) != 0;
+            assert_eq!(self.io.usart3_tx_high(), Some(high), "TX sample {sample}");
+            self.io.advance_usart3_tx(1).unwrap();
+        }
+    }
+
+    fn check_rx_prefix(&self, n: usize) {
+        assert_eq!(&self.sram[..n], &FIRST[..n]);
+        assert!(self.sram[n..8].iter().all(|&b| b == 0xcc));
+    }
+
+    fn check_reuse(&mut self, cpu: &mut Cpu, n: usize) {
+        self.expect_stage(cpu, Some(0x60000));
+        self.stopped();
+        self.check_rx_prefix(n);
+        assert_eq!(self.reg(CR1) & 0x40, 0);
+        assert!(self.sram[8..16].iter().all(|&b| b == 0xcc));
+        self.expect_stage(cpu, Some(0x10000));
+        self.send(&NEXT);
+        self.expect_stage(cpu, Some(0x10000));
+        self.check_tx(&[0xc3], 0..160);
+        self.expect_stage(cpu, None);
+        self.stopped();
+        self.check_rx_prefix(n);
+        assert_eq!(&self.sram[8..12], &NEXT);
+        assert_eq!(&self.sram[12..16], &[0xcc; 4]);
+        assert_eq!(self.reg(CR1) & 0x40, 0);
+        assert_eq!(self.reg(ISR) & 0x40, 0x40);
+    }
+}
+
+fn concurrent(flash: &[u8], schedule: Schedule) -> (Board<'_>, Cpu) {
+    let (mut board, mut cpu) = Board::boot(flash, Case::Duplex);
+    board.sram[16] = schedule as u8;
+    board.expect_stage(&mut cpu, Some(0));
+    board.configured();
+    board.expect_stage(&mut cpu, Some(0x30000));
+    let fixed = matches!(schedule, Schedule::FixedRxFirst | Schedule::FixedTxFirst);
+    assert_eq!(board.reg(CR1) & 0x50, if fixed { 0x40 } else { 0x50 });
+    assert_eq!(board.reg(CR3) & 0x41, 0x41);
+    assert_eq!(board.reg(NDTR), 4);
+    assert_eq!(board.reg(ISR) & 0x0080_0040, 0);
+    assert!(board.handlers.is_empty());
+    (board, cpu)
+}
+
+const TX: [u8; 2] = [0x56, 0xa7];
+
+#[test]
+fn polling_a_short_dma_read_first_can_swallow_the_flush_wake_in_embassy_0_6_0() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("duplex-{opt}.bin")).unwrap();
+        for schedule in [
+            Schedule::RxFirst,
+            Schedule::TxFirst,
+            Schedule::FixedRxFirst,
+            Schedule::FixedTxFirst,
+        ] {
+            let (mut board, mut cpu) = concurrent(&flash, schedule);
+            let fixed = matches!(schedule, Schedule::FixedRxFirst | Schedule::FixedTxFirst);
+            board.send(&FIRST[..1]);
+            board.check_tx(&TX, 0..320);
+            if !fixed {
+                board.io.usart3_input(RxEvent::Idle).unwrap();
+            }
+            board.expect_stage(&mut cpu, Some(0x70000));
+            assert_eq!(board.reg(ISR) & 0x50, if fixed { 0x40 } else { 0x50 });
+            assert_eq!(board.reg(CR1) & 0x50, 0);
+            assert!(board.handlers.contains(&USART));
+            board.expect_stage(&mut cpu, Some(0x80000));
+            assert_eq!(board.reg(ISR) & 0x50, 0);
+            if matches!(schedule, Schedule::RxFirst | Schedule::FixedRxFirst) {
+                board.expect_stage(&mut cpu, Some(0x630001));
+                if fixed {
+                    assert_eq!(board.reg(NDTR), 3);
+                    assert_eq!(board.reg(STREAM) & 1, 1);
+                    assert_eq!(board.io.select(false), None);
+                } else {
+                    board.stopped();
+                }
+                assert_eq!(board.reg(CR1) & 0x40, 0);
+                board.check_rx_prefix(1);
+            } else {
+                if fixed {
+                    board.expect_stage(&mut cpu, Some(0x90000));
+                    board.send(&FIRST[1..]);
+                }
+                board.check_reuse(&mut cpu, if fixed { 4 } else { 1 });
+            }
+        }
+        println!("opt={opt} read and read_until_idle lost TC only with RX polled first");
+    }
+}
+
+#[test]
+fn both_halves_restart_after_staged_cancellation_at_each_transmit_sample() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("duplex-{opt}.bin")).unwrap();
+        for schedule in [Schedule::CancelRead, Schedule::CancelFlush] {
+            let (start, core) = concurrent(&flash, schedule);
+            let mut tested = 0;
+            for n in 0..=FIRST.len() {
+                for sample in 0..=320 {
+                    let mut board = start.clone();
+                    let mut cpu = core.clone();
+                    board.send(&FIRST[..n]);
+                    board.check_tx(&TX, 0..sample);
+                    board.expect_stage(&mut cpu, Some(0x40000));
+                    board.check_rx_prefix(n);
+                    assert_eq!(board.reg(NDTR), 4 - n as u32);
+                    if schedule == Schedule::CancelRead {
+                        board.stopped();
+                        board.io.usart3_input(RxEvent::Byte(0xdd)).unwrap();
+                        assert!(!board.beat());
+                        board.check_tx(&TX, sample..320);
+                        board.check_reuse(&mut cpu, n);
+                    } else {
+                        // A new flush waits for the original bytes unless TC already arrived.
+                        if sample < 320 {
+                            board.expect_stage(&mut cpu, Some(0x10000));
+                            board.check_tx(&TX, sample..320);
+                        }
+                        board.expect_stage(&mut cpu, Some(0x50000));
+                        assert_eq!(board.reg(ISR) & 0x40, 0x40);
+                        board.send(&FIRST[n..]);
+                        board.check_reuse(&mut cpu, 4);
+                    }
+                    tested += 1;
+                }
+            }
+            println!("opt={opt} {schedule:?} completed {tested} schedules");
+        }
+    }
+}
+
+// One peripheral event delivered between two instructions of a future's cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    TxComplete,
+    Byte,
+    ByteThenIdle,
+}
+
+fn finish_after_cleanup(mut board: Board<'_>, mut cpu: Cpu, schedule: Schedule, arrival: Arrival) {
+    let mut sent = 0;
+    match arrival {
+        Arrival::TxComplete => board.check_tx(&TX, 0..320),
+        Arrival::Byte | Arrival::ByteThenIdle => {
+            board.io.usart3_input(RxEvent::Byte(FIRST[0])).unwrap();
+            board.beat();
+            if arrival == Arrival::ByteThenIdle {
+                board.io.usart3_input(RxEvent::Idle).unwrap();
+            }
+            sent = 1;
+        }
+    }
+    board.expect_stage(&mut cpu, Some(0x40000));
+    let received = 4 - board.reg(NDTR) as usize;
+    assert!(received <= sent);
+    if schedule == Schedule::CancelRead {
+        // A byte that missed the DMA transfer stays in the FIFO, never in the released buffer.
+        assert_eq!(board.reg(ISR) & 0x20 != 0, received < sent);
+        board.stopped();
+        if arrival != Arrival::TxComplete {
+            board.check_tx(&TX, 0..320);
+        }
+        board.check_reuse(&mut cpu, received);
+    } else {
+        assert_eq!(received, sent);
+        if arrival != Arrival::TxComplete {
+            board.expect_stage(&mut cpu, Some(0x10000));
+            board.check_tx(&TX, 0..320);
+        }
+        board.expect_stage(&mut cpu, Some(0x50000));
+        board.send(&FIRST[sent..]);
+        board.check_reuse(&mut cpu, 4);
+    }
+}
+
+#[test]
+fn an_arrival_at_any_instruction_of_a_cancelled_future_leaves_both_halves_usable() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("duplex-{opt}.bin")).unwrap();
+        for (schedule, arrivals) in [
+            (
+                Schedule::CancelRead,
+                &[Arrival::TxComplete, Arrival::Byte, Arrival::ByteThenIdle][..],
+            ),
+            // An idle gap would complete the surviving read early.
+            (Schedule::CancelFlush, &[Arrival::TxComplete, Arrival::Byte]),
+        ] {
+            let (mut board, mut cpu) = concurrent(&flash, schedule);
+            let mut boundaries = 0;
+            while board.marker.is_none() {
+                for &arrival in arrivals {
+                    finish_after_cleanup(board.clone(), cpu.clone(), schedule, arrival);
+                }
+                assert_eq!(board.step(&mut cpu), Ok(None));
+                boundaries += 1;
+                assert!(boundaries < 4096);
+            }
+            assert_eq!(board.marker, Some(0x40000));
+            println!("opt={opt} {schedule:?} {arrivals:?} at {boundaries} boundaries");
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_flush_leaves_its_interrupt_armed_and_wakes_the_task_once() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("duplex-{opt}.bin")).unwrap();
+        let (mut board, mut cpu) = concurrent(&flash, Schedule::LateFlushWake);
+        board.expect_stage(&mut cpu, Some(0x40000));
+        assert_eq!(board.reg(CR1) & 0x40, 0x40);
+        assert!(board.handlers.is_empty());
+        board.check_tx(&TX, 0..320);
+        // The guest requires the wake. A new flush then finds TC set and never waits.
+        board.expect_stage(&mut cpu, Some(0x50000));
+        assert_eq!(board.handlers, [USART]);
+        assert_eq!(board.reg(CR1) & 0x40, 0);
+        board.send(&FIRST);
+        board.check_reuse(&mut cpu, 4);
     }
 }

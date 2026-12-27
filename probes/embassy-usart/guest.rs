@@ -7,12 +7,19 @@ use core::panic::PanicInfo;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use embassy_stm32::usart::{self, Error, UartRx};
+use embassy_stm32::usart;
+#[cfg(not(feature = "duplex"))]
+use embassy_stm32::usart::{Error, UartRx};
 use embassy_stm32::{bind_interrupts, dma, peripherals, rcc};
+
+#[cfg(feature = "duplex")]
+mod duplex;
 
 bind_interrupts!(struct Irqs {
     USART3 => usart::InterruptHandler<peripherals::USART3>;
     DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
+    #[cfg(feature = "duplex")]
+    DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
 });
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -61,7 +68,13 @@ pub extern "C" fn probe() -> ! {
     let p = embassy_stm32::init(config);
     let mut config = usart::Config::default();
     config.baudrate = 1_000_000;
+    #[cfg(not(feature = "duplex"))]
     let mut uart = UartRx::new(p.USART3, p.PD9, p.DMA1_CH0, Irqs, config).unwrap();
+    #[cfg(feature = "duplex")]
+    let (mut tx, mut uart) =
+        usart::Uart::new(p.USART3, p.PD9, p.PD8, p.DMA1_CH1, p.DMA1_CH0, Irqs, config)
+            .unwrap()
+            .split();
     // SAFETY: Only this task owns these disjoint D2 SRAM buffers and the read-only
     // scenario byte. Each DMA transfer ends before its buffer is released.
     let (scenario, first, next) = unsafe {
@@ -75,21 +88,31 @@ pub extern "C" fn probe() -> ! {
     let waker = unsafe { Waker::from_raw(raw(core::ptr::null())) };
     let cx = &mut Context::from_waker(&waker);
     marker::<0>(0);
-    let result = if scenario == 2 {
-        wait(uart.read(first), false, cx).map(|r| r.map(|()| first.len()))
-    } else {
-        wait(uart.read_until_idle(first), scenario == 1, cx)
-    };
-    let outcome = match result {
-        None => 10,
-        Some(Ok(n)) => n,
-        Some(Err(Error::Framing)) => 11,
-        Some(Err(Error::Noise)) => 12,
-        Some(Err(Error::Overrun)) => 13,
-        _ => panic!(),
-    };
-    marker::<2>(outcome);
+    #[cfg(feature = "duplex")]
+    duplex::overlap(scenario, &mut tx, &mut uart, first, cx);
+    #[cfg(not(feature = "duplex"))]
+    {
+        let result = if scenario == 2 {
+            wait(uart.read(first), false, cx).map(|r| r.map(|()| first.len()))
+        } else {
+            wait(uart.read_until_idle(first), scenario == 1, cx)
+        };
+        let outcome = match result {
+            None => 10,
+            Some(Ok(n)) => n,
+            Some(Err(Error::Framing)) => 11,
+            Some(Err(Error::Noise)) => 12,
+            Some(Err(Error::Overrun)) => 13,
+            _ => panic!(),
+        };
+        marker::<2>(outcome);
+    }
     wait(uart.read(next), false, cx).unwrap().unwrap();
+    #[cfg(feature = "duplex")]
+    {
+        tx.blocking_write(&[0xc3]).unwrap();
+        wait(tx.flush(), false, cx).unwrap().unwrap();
+    }
     // SAFETY: Keel stops at this breakpoint. Trap if execution resumes.
     unsafe { asm!("bkpt #42", "udf #0", options(noreturn, nostack)) }
 }
