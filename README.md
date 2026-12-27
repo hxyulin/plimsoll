@@ -3,8 +3,9 @@
 Plimsoll is a Rust workspace for testing firmware drivers against independently specified device
 models. The first target is the STM32H723. The name comes from the load line on a ship.
 
-The initial workspace contains the host build and [verification plan](docs/verification.md).
-Device coverage starts with the first executable conformance test.
+The first working model is the **STM32H723 GPIO output latch**. You can test it directly,
+prove the set/reset rule with Kani, or execute ST's compiled GPIO driver through Keel.
+The host library has no external dependencies.
 
 ## Local checks
 
@@ -21,6 +22,21 @@ The repository pins the compiler and commits the lockfile.
 
 If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository checks run with
 `prek run --all-files`.
+
+## GPIO checks
+
+| Command | Scope |
+|---|---|
+| `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
+| `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
+| `KEEL=/path/to/keel just hal-gpio` | The STM32CubeH7 GPIO driver at two optimization levels, starting from every latch value |
+
+The optional [HAL probe](probes/st-gpio/README.md) needs an Arm GNU toolchain and a local
+Keel checkout with Thumb support. It downloads pinned ST sources unless you supply a local
+SDK. Only the register tests run in the default CI job. The [device documentation][gpio]
+lists the model assumptions and proof boundary.
+
+[gpio]: crates/plimsoll/README.md
 
 ## How it fits together
 

@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "plimsoll-st-gpio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "driver"
+path = "driver.rs"
+
+[dev-dependencies]
+keel-thumb-interp = { path = "../keel/crates/keel-thumb-interp" }
+plimsoll = { path = "../plimsoll/crates/plimsoll" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true

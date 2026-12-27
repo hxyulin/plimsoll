@@ -38,10 +38,9 @@ For STM32H723 use [RM0468][rm], [DS13313][ds], [ES0491][errata] and the
 
 ## Integration order
 
-- Begin with GPIO output latch changes. Test an atomic set and reset, a conflicting request,
-  unrelated bits and invalid access widths. Keep pin voltage and board wiring separate.
-- Compile a small probe using [ST's STM32H7 HAL][st]. Pin HAL, CMSIS Device and CMSIS Core
-  from a consistent STM32CubeH7 release. Use [Keel][keel] for bounded Thumb execution.
+- The [GPIO model](../crates/plimsoll/README.md) covers output latch changes. Its
+  [probe](../probes/st-gpio/README.md) compiles [ST's STM32H7 HAL][st] with matching CMSIS
+  Device and Core headers and runs the resulting Thumb instructions through [Keel][keel].
 - Exercise the same contract through [Embassy][embassy]. Check the visible state and events.
   Exact instruction sequences and the number of register reads may differ.
 - Compare compiler outputs using identical fixtures. Keep the guest compiler selectable.
