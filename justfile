@@ -91,3 +91,7 @@ rattle-x86:
 # Compare a fixed-width Rust function through stock rustc and Flux plus Keel.
 flux-thumb:
     sh probes/flux-thumb/run.sh
+
+# Run the buffered Embassy FDCAN1 driver at both optimization levels.
+embassy-can:
+    sh probes/embassy-can/run.sh
