@@ -1,6 +1,8 @@
 //! STM32H723 peripherals. Each model documents its clock, reset and address inputs.
 
+mod adc;
 mod dma;
+mod exti;
 mod fdcan;
 mod gpio;
 mod gpiod;
@@ -10,6 +12,8 @@ mod iwdg;
 mod nvic;
 mod octospi;
 mod pwm_timer;
+mod rcc;
+mod rtc_backup;
 mod spi;
 mod systick;
 mod tim2;
@@ -17,7 +21,9 @@ mod usart;
 mod usart3;
 mod usb;
 
+pub use adc::Adc1;
 pub use dma::{Dma1, Dma1 as Dma1Stream0, DmaBeat};
+pub use exti::Exti;
 pub use fdcan::{CanFrame, CanLevel, Fdcan1, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
 pub use gpiod::{GpioDrive, Gpiod};
@@ -27,6 +33,8 @@ pub use iwdg::Iwdg;
 pub use nvic::{Exception, Nvic};
 pub use octospi::{OctoSpi, OctoSpiPhase, OctoSpiTransaction};
 pub use pwm_timer::{PwmEvents, PwmOutput, PwmTimer, PwmTimerKind};
+pub use rcc::{Rcc, ResetCause};
+pub use rtc_backup::RtcBackup;
 pub use spi::Spi;
 pub use systick::SysTick;
 pub use tim2::Tim2;

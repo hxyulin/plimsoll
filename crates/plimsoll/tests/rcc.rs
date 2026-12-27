@@ -1,0 +1,235 @@
+//! RM0468 Rev 3 §§6.8, 8.4.4 and 8.7. Tables 52, 53 and 61–70.
+
+use plimsoll::stm32h723::{PwmTimerKind::*, Rcc, RegisterError, ResetCause};
+
+#[test]
+fn startup_uses_hsi_and_exposes_reset_values_through_both_aliases() {
+    let r = Rcc::new(25_000_000);
+    for (offset, value) in [
+        (0, 5),
+        (0x10, 0),
+        (0x18, 0),
+        (0x1c, 0),
+        (0x20, 0),
+        (0x28, 0x0202_0200),
+        (0x2c, 0x01ff_0000),
+        (0x30, 0x0101_0280),
+        (0x38, 0x0101_0280),
+        (0x40, 0x0101_0280),
+        (0x4c, 0),
+        (0x50, 0),
+        (0x54, 0),
+        (0x58, 0),
+        (0xd0, 0xfa0000),
+        (0x130, 0xfa0000),
+        (0x400, 0xf000_c000),
+        (0x404, 0x4000),
+        (0x40c, 0x46),
+        (0x418, 0x4000),
+    ] {
+        assert_eq!(r.read32(offset), Ok(value));
+    }
+    assert_eq!(r.sysclk_hz(), 64_000_000);
+    assert_eq!(r.hclk_hz(), 64_000_000);
+    assert_eq!(r.fdcan_ker_hz(), 0);
+    assert_eq!(r.usb_ker_hz(), 0);
+}
+
+#[test]
+fn each_bus_has_separate_reset_bits_and_one_shared_enable_latch() {
+    let mut r = Rcc::new(0);
+    for (reset, enable, bit) in [
+        (0x7c, 0xd4, 14),
+        (0x80, 0xd8, 5),
+        (0x84, 0xdc, 6),
+        (0x88, 0xe0, 3),
+        (0x8c, 0xe4, 3),
+        (0x90, 0xe8, 6),
+        (0x94, 0xec, 8),
+        (0x98, 0xf0, 0),
+        (0x9c, 0xf4, 1),
+    ] {
+        assert_eq!(r.read32(reset), Ok(0));
+        assert_eq!(r.read32(enable), Ok(if enable == 0xf4 { 65536 } else { 0 }));
+        r.write32(enable + 0x60, 1 << bit).unwrap();
+        r.write32(reset, 1 << bit).unwrap();
+        assert_eq!(r.read32(enable), Ok(1 << bit));
+        r.write32(enable, 0).unwrap();
+        assert_eq!(r.read32(enable + 0x60), Ok(0));
+        assert_eq!(r.read32(reset), Ok(1 << bit));
+    }
+}
+
+#[test]
+fn an_enabled_pll_locks_the_common_source_and_only_its_own_divider() {
+    for i in 0..3 {
+        let mut r = Rcc::new(24_000_000);
+        r.write32(0x28, 0x00c0_c0c2).unwrap();
+        let enable = 0x10001 | (1 << (24 + 2 * i));
+        let off = r;
+        assert_eq!(r.write32(0, enable), Err(RegisterError::State));
+        assert_eq!(r, off);
+        r.write32(0, 0x10001).unwrap();
+        r.write32(0, enable).unwrap();
+        r.write32(0x28, 0).unwrap();
+        assert_eq!(r.read32(0x28), Ok(2 | (12 << (4 + 8 * i))));
+        let saved = r;
+        for (offset, value) in [(0x30 + 8 * i, 99), (0x2c, 0), (0, enable & !0x10000)] {
+            assert_eq!(r.write32(offset, value), Err(RegisterError::State));
+            assert_eq!(r, saved);
+        }
+        r.write32(0, 1).unwrap();
+        r.write32(0x28, 3).unwrap();
+        assert_eq!(r.read32(0x28), Ok(3));
+    }
+}
+
+#[test]
+fn three_independent_integer_plls_drive_the_system_can_and_usb() {
+    // A 25 MHz crystal divided by 5 gives 5 MHz to each VCO.
+    let mut r = Rcc::new(25_000_000);
+    for (offset, value) in [
+        (0x40c, 2),
+        (0x418, 0),
+        (0, 0x10001),
+        (0x28, 0x0050_5052),
+        (0x30, 99),
+        (0x38, 95 | (5 << 16)),
+        (0x40, 95 | (9 << 16)),
+        (0x2c, 0x0091_0888),
+        (0, 0x1501_0001),
+        (0x18, 8),
+        (0x1c, 0x640),
+        (0x50, 2 << 28),
+        (0x54, 2 << 20),
+        (0x10, 3),
+    ] {
+        r.write32(offset, value).unwrap();
+    }
+    assert_eq!(r.read32(0x10), Ok(0x1b));
+    assert_eq!(r.read32(0).unwrap() & 0x3f03_0000, 0x3f03_0000);
+    assert_eq!(r.sysclk_hz(), 500_000_000);
+    assert_eq!(r.hclk_hz(), 250_000_000);
+    assert_eq!(r.pclk1_hz(), 125_000_000);
+    assert_eq!(r.pclk2_hz(), 31_250_000);
+    assert_eq!(r.tim_ker_hz(Tim12), 250_000_000);
+    assert_eq!(r.tim_ker_hz(Tim1), 62_500_000);
+    r.write32(0x10, 0x8003).unwrap();
+    assert_eq!(r.tim_ker_hz(Tim1), 125_000_000);
+    assert_eq!(r.fdcan_ker_hz(), 80_000_000);
+    assert_eq!(r.usb_ker_hz(), 48_000_000);
+    r.write32(0x54, 3 << 20).unwrap();
+    assert_eq!(r.usb_ker_hz(), 0);
+    r.write32(0, 0x1501_1001).unwrap();
+    assert_eq!(r.usb_ker_hz(), 48_000_000);
+    r.write32(0x50, 0).unwrap();
+    assert_eq!(r.fdcan_ker_hz(), 25_000_000);
+}
+
+#[test]
+fn internal_sources_and_both_ahb_dividers_feed_the_timer_clock() {
+    let mut r = Rcc::new(0);
+    r.write32(0x40c, 2).unwrap();
+    r.write32(0, 0x89).unwrap();
+    assert_eq!(r.sysclk_hz(), 32_000_000);
+    r.write32(0x10, 1).unwrap();
+    assert_eq!(r.sysclk_hz(), 4_000_000);
+    r.write32(0x18, 0x80c).unwrap();
+    assert_eq!(r.hclk_hz(), 31_250);
+    r.write32(0x18, 0).unwrap();
+    for (i, divisor) in [1, 1, 1, 1, 2, 4, 8, 16].into_iter().enumerate() {
+        r.write32(0x1c, (i as u32) * 0x110).unwrap();
+        for (timpre, multiplier) in [(0, 2), (0x8000, 4)] {
+            r.write32(0x10, 1 | timpre).unwrap();
+            for kind in [Tim1, Tim3, Tim5, Tim12] {
+                assert_eq!(
+                    r.tim_ker_hz(kind),
+                    (4_000_000 / divisor * multiplier).min(4_000_000)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_system_reset_retains_the_supply_and_accumulates_causes_until_rmvf() {
+    let mut r = Rcc::new(16_000_000);
+    r.write16(0x132, 1).unwrap();
+    r.write16(0x40c, 0x42).unwrap();
+    r.write16(0x40e, 0x100).unwrap();
+    assert_eq!(r.read32(0x40c), Ok(0x0500_0042));
+    assert_eq!(r.read32(0x404), Ok(0x6000));
+    r.write32(0x418, 0).unwrap();
+    assert_eq!(r.read32(0x404), Ok(0x2000));
+    r.write32(0xe8, 0x80).unwrap();
+    r.warm_reset(ResetCause::IndependentWatchdog);
+    assert_eq!(r.read32(0x130), Ok(0x0442_0000));
+    assert_eq!(r.read32(0xe8), Ok(0));
+    assert_eq!(r.read32(0x418), Ok(0x6000));
+    assert_eq!(r.read32(0x40c), Ok(0x0500_0042));
+    r.warm_reset(ResetCause::Software);
+    assert_eq!(r.read32(0xd0), Ok(0x0542_0000));
+    r.write32(0xd0, 0x0543_0000).unwrap();
+    assert_eq!(r.read32(0x130), Ok(0));
+}
+
+#[test]
+fn invalid_clock_changes_and_offsets_preserve_all_registers() {
+    let mut r = Rcc::new(0);
+    let saved = r;
+    for (offset, value) in [
+        (0, 1 << 16),
+        (0x10, 3),
+        (0x10, 4),
+        (0x18, 128),
+        (0x1c, 1),
+        (0x20, 128),
+        (0x28, 4),
+        (0x2c, 1),
+        (0x30, 2),
+        (0x30, 0x410),
+        (0x40, 1 << 31),
+        (0x4c, 3 << 28),
+        (0x50, 3 << 28),
+        (0x54, 6),
+        (0x58, 7 << 28),
+        (0x80, 4),
+        (0xdc, 8),
+        (0xe0, 256),
+        (0x130, 1),
+        (0x400, 2),
+        (0x404, 0),
+        (0x40c, 0),
+        (0x418, 0),
+        (0x19, 0),
+        (0x34, 0),
+    ] {
+        assert!(r.write32(offset, value).is_err(), "{offset:x}");
+        assert_eq!(r, saved);
+    }
+    r.write32(0x28, 0).unwrap();
+    assert_eq!(r.write32(0, 0x0100_0001), Err(RegisterError::State));
+}
+
+#[test]
+fn the_supply_must_be_configured_before_switching_and_a_disabled_output_cannot_drive_sysclk() {
+    let mut r = Rcc::new(16_000_000);
+    r.write32(0, 0x10001).unwrap();
+    let before = r;
+    assert_eq!(r.write32(0x10, 2), Err(RegisterError::State));
+    assert_eq!(r.write32(0, 0x10009), Err(RegisterError::State));
+    assert_eq!(r.write32(0x400, 0), Err(RegisterError::Configuration));
+    assert_eq!(r, before);
+    r.write32(0x40c, 2).unwrap();
+    r.write32(0x10, 2).unwrap();
+    r.write32(0x28, 0x42).unwrap();
+    r.write32(0x2c, 0x20008).unwrap();
+    r.write32(0x30, 119 | (9 << 16)).unwrap();
+    r.write32(0, 0x0101_0000).unwrap();
+    r.write32(0x54, 1 << 20).unwrap();
+    r.write32(0x50, 1 << 28).unwrap();
+    assert_eq!(r.usb_ker_hz(), 48_000_000);
+    assert_eq!(r.fdcan_ker_hz(), 48_000_000);
+    assert_eq!(r.write32(0x10, 3), Err(RegisterError::State));
+    assert_eq!(r.sysclk_hz(), 16_000_000);
+}
