@@ -9,6 +9,19 @@ SysTick and full-duplex USART3 FIFOs with receive and transmit DMA. It has no ex
 Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
 comparisons are optional.
 
+## STM32H723 peripheral models
+
+| Model | Scope |
+|---|---|
+| [Spi](docs/serial-buses.md#spi), [I2c](docs/serial-buses.md#i2c-v2), [OctoSpi](docs/serial-buses.md#octospi) | Serial buses with external peers |
+| [UsbOtgHs](docs/usb.md) | Full-speed USB device transfers |
+| [PwmTimer](docs/pwm-iwdg.md#pwm-timers) | TIM1, TIM3, TIM5 and TIM12 waveforms and events |
+| [Iwdg](docs/pwm-iwdg.md#iwdg1) | IWDG1 reload windows and reset |
+| [Rcc](docs/system-peripherals.md#rcc-and-pwr) | RCC and PWR clock selection, gating and reset |
+| [Exti](docs/system-peripherals.md#exti-and-syscfg) | SYSCFG routing and GPIO edge interrupts |
+| [Adc1](docs/system-peripherals.md#adc1) | Regular conversions from explicit samples |
+| [RtcBackup](docs/system-peripherals.md#rtc-backup) | Protected backup words across system resets |
+
 ## Local checks
 
 With Rust available through rustup, run these commands from the repository root.

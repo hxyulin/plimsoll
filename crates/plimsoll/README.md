@@ -6,6 +6,19 @@ with the host toolchain alone. CPU adapters and driver probes consume the librar
 Run `cargo test --locked -p plimsoll` from the workspace root. See the
 [verification plan](../../docs/verification.md) for the evidence expected with each model.
 
+## STM32H723 peripheral models
+
+| Model | Scope |
+|---|---|
+| [Spi](../../docs/serial-buses.md#spi), [I2c](../../docs/serial-buses.md#i2c-v2), [OctoSpi](../../docs/serial-buses.md#octospi) | Serial buses with external peers |
+| [UsbOtgHs](../../docs/usb.md) | Full-speed USB device transfers |
+| [PwmTimer](../../docs/pwm-iwdg.md#pwm-timers) | TIM1, TIM3, TIM5 and TIM12 waveforms and events |
+| [Iwdg](../../docs/pwm-iwdg.md#iwdg1) | IWDG1 reload windows and reset |
+| [Rcc](../../docs/system-peripherals.md#rcc-and-pwr) | RCC and PWR clock selection, gating and reset |
+| [Exti](../../docs/system-peripherals.md#exti-and-syscfg) | SYSCFG routing and GPIO edge interrupts |
+| [Adc1](../../docs/system-peripherals.md#adc1) | Regular conversions from explicit samples |
+| [RtcBackup](../../docs/system-peripherals.md#rtc-backup) | Protected backup words across system resets |
+
 ## STM32H723 interrupt delivery
 
 [`Interrupts`](src/stm32h723/interrupts.rs) connects [SysTick](../../docs/systick.md) and
