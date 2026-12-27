@@ -128,13 +128,16 @@ See RM0468 §§61.4.1–3, 61.4.18–21, 61.5 and 61.7 and ES0491 §2.22.
 
 - `system.mpu.region` resolves the highest enabled region with subregion exclusions.
   `allows` evaluates AP, XN and privileged background access for a single address.
-  The CPU adapter supplies the default map and invokes fault recording explicitly.
-  MPU checks are separate from MMIO decoding and DMA. The part has 16 regions
-  ([DS13313 Rev 5][ds] §3.2). See [PM0253 Rev 6][pm] §4.6 and Tables 91–93.
-- SCB records CPACR, CCR, SHCSR, AIRCR grouping, cache selection and the last cache
-  maintenance operation. Fault address latches and write-one-to-clear status are
-  externally stimulated. CCSIDR uses the 32 KiB encodings from PM0253 Table 81.
-  See §§4.3, 4.5, 4.7–8. No FPU execution or automatic fault escalation handler runs.
+  `is_cacheable` evaluates Normal Cacheable vs Non-Cacheable / Device regions with the
+  PM0253 Table 15 default map. `system.check_dma_coherency` checks DMA buffers against
+  ITCM/DTCM reachability, D2 SRAM1 clocking, full 256×4 `DCISW` L1 D-cache invalidation
+  before `CCR.DC`, and cacheability (`CacheHazard`). The part has 16 regions
+  ([DS13313 Rev 5][ds] §3.2). See [PM0253 Rev 6][pm] §§4.5–6 and Tables 91–93.
+- SCB records CPACR, CCR, SHCSR, AIRCR grouping, cache selection, the 256×4 `DCISW`
+  invalidation bitmap, and the last cache maintenance operation. Fault address latches
+  and write-one-to-clear status are externally stimulated. CCSIDR uses the 32 KiB
+  encodings from PM0253 Table 81. See §§4.3, 4.5, 4.7–8. No FPU execution, cache line
+  eviction, or automatic fault escalation handler runs.
 - RNG has a seedable deterministic sequence, immediate readiness with RNGEN and
   no entropy or health checks. CRS stores HSI48 trim settings. OCTOSPIM records
   port configuration. FLASH_ACR stores latency and WRHIGHFREQ. Timing and physical

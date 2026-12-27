@@ -206,7 +206,7 @@ fn invalid_registers_modes_and_host_packets_have_no_side_effects() {
         (0x800, 0x0220_0000, Configuration),
         (0x814, 128, Configuration),
         (0x818, 1, Access),
-        (0x930, 2 << 19, Configuration),
+        (0x930, 1 << 29, Configuration),
         (0x920, 0x8648_8040, Configuration),
         (0x938, 0, Access),
         (0xc20, 1, Access),
@@ -274,4 +274,93 @@ fn ep_zero_out_tracks_the_in_packet_size() {
     let before = usb.clone();
     assert_eq!(usb.write32(0xb00, 0x8400_0000), Err(Configuration));
     assert_eq!(usb, before);
+}
+
+#[test]
+fn flushing_an_active_in_tx_fifo_fails_until_snak_and_epdis_complete() {
+    let mut usb = connected();
+    // Configure Bulk IN EP1 (MPS=64, TXFIFO=1) and queue one packet with EPENA=1.
+    usb.write32(0x104, 0x0020_0040).unwrap();
+    usb.write32(0x920, (1 << 22) | (2 << 18) | (1 << 15) | 64)
+        .unwrap();
+    usb.write32(0x930, (1 << 19) | 4).unwrap();
+    usb.write32(
+        0x920,
+        (1 << 31) | (1 << 26) | (1 << 22) | (2 << 18) | (1 << 15) | 64,
+    )
+    .unwrap();
+    usb.write32(0x2000, 0xdead_beef).unwrap();
+
+    // Flushing TXFIFO 1 or all FIFOs while EP1 has EPENA=1 must fail atomically (RM0468 §62.14.5).
+    let before = usb.clone();
+    assert_eq!(usb.write32(0x10, (1 << 6) | 0x20), Err(State));
+    assert_eq!(usb.write32(0x10, (16 << 6) | 0x20), Err(State));
+    assert_eq!(usb, before);
+
+    // Proper teardown sequence: SNAK -> INEPNE latched -> EPDIS -> TXFFLSH succeeds.
+    let ctl = usb.read32(0x920).unwrap();
+    usb.write32(0x920, ctl | (1 << 27)).unwrap();
+    assert_ne!(usb.read32(0x928).unwrap() & (1 << 6), 0); // INEPNE
+    usb.write32(0x920, ctl | (1 << 30) | (1 << 27)).unwrap();
+    assert_eq!(usb.read32(0x920).unwrap() & (1 << 31), 0); // EPENA cleared
+    assert_ne!(usb.read32(0x928).unwrap() & 2, 0); // EPDISD
+    usb.write32(0x10, (1 << 6) | 0x20).unwrap();
+    assert_eq!(usb.read32(0x938), Ok(0x20)); // TXFIFO 1 fully drained
+}
+
+#[test]
+fn bulk_endpoints_transfer_multiple_packets_and_short_out_ends_transfer_early() {
+    let mut usb = connected();
+    // Bulk IN EP1: 130 bytes across 3 packets (64 + 64 + 2).
+    usb.write32(0x104, 0x0040_0040).unwrap();
+    usb.write32(0x920, (1 << 22) | (2 << 18) | (1 << 15) | 64)
+        .unwrap();
+    usb.write32(0x930, (3 << 19) | 130).unwrap();
+    usb.write32(
+        0x920,
+        (1 << 31) | (1 << 26) | (1 << 22) | (2 << 18) | (1 << 15) | 64,
+    )
+    .unwrap();
+    for word in 0..33u32 {
+        usb.write32(0x2000, word).unwrap();
+    }
+    let p1 = usb.take_in(1).unwrap();
+    assert_eq!(p1.len(), 64);
+    assert_eq!(usb.read32(0x928).unwrap() & 1, 0); // XFRC not yet set
+    assert_ne!(usb.read32(0x920).unwrap() & (1 << 31), 0); // EPENA still set
+    let p2 = usb.take_in(1).unwrap();
+    assert_eq!(p2.len(), 64);
+    assert_eq!(usb.read32(0x928).unwrap() & 1, 0);
+    let p3 = usb.take_in(1).unwrap();
+    assert_eq!(p3.len(), 2);
+    assert_eq!(usb.read32(0x928).unwrap() & 1, 1); // XFRC set on last packet
+    assert_eq!(usb.read32(0x920).unwrap() & (1 << 31), 0);
+
+    // Bulk OUT EP1: armed for 3 packets (192 bytes); 64 + 10 short packet terminates early.
+    usb.write32(0xb20, (2 << 18) | (1 << 15) | 64).unwrap();
+    usb.write32(0xb30, (3 << 19) | 192).unwrap();
+    usb.write32(0xb20, (1 << 31) | (1 << 26) | (2 << 18) | (1 << 15) | 64)
+        .unwrap();
+    usb.deliver_out(1, &[0xaa; 64]).unwrap();
+    assert_ne!(usb.read32(0xb20).unwrap() & (1 << 31), 0); // still enabled after full packet
+    assert_eq!(usb.read32(0xb20).unwrap() & (1 << 17), 0); // NAK still clear
+    usb.deliver_out(1, &[0xbb; 10]).unwrap();
+    assert_ne!(usb.read32(0xb20).unwrap() & (1 << 17), 0); // NAK set after short packet
+    // Pop packet 1 (status + 16 words), packet 2 (status + 3 words), then completion status.
+    let s1 = usb.read32(0x20).unwrap();
+    assert_eq!((s1 >> 17) & 15, 2);
+    assert_eq!((s1 >> 4) & 0x7ff, 64);
+    for _ in 0..16 {
+        assert_eq!(usb.read32(0x1000), Ok(0xaaaa_aaaa));
+    }
+    let s2 = usb.read32(0x20).unwrap();
+    assert_eq!((s2 >> 17) & 15, 2);
+    assert_eq!((s2 >> 4) & 0x7ff, 10);
+    for _ in 0..3 {
+        usb.read32(0x1000).unwrap();
+    }
+    let done = usb.read32(0x20).unwrap();
+    assert_eq!((done >> 17) & 15, 3);
+    assert_eq!(usb.read32(0xb28).unwrap() & 1, 1);
+    assert_eq!(usb.read32(0xb20).unwrap() & (1 << 31), 0);
 }

@@ -123,3 +123,43 @@ fn the_peer_observes_complete_frames_only_and_disable_discards_partial_frames() 
     }
     assert_eq!(seen, [0x24]);
 }
+
+#[test]
+fn simplex_tx_only_sends_without_rx_overrun_and_modf_disables_master() {
+    let mut seen = Vec::new();
+    {
+        let mut spi = Spi::new(|b| {
+            seen.push(b);
+            0xff
+        });
+        // CFG2: MASTER | COMM=01 (simplex TX) | SSM.
+        spi.write32(12, (1 << 26) | (1 << 22) | (1 << 17)).unwrap();
+        // Enabling with SSM=1 and SSI=0 triggers MODF, clearing SPE and MASTER.
+        spi.write32(0, 1).unwrap();
+        assert_eq!(spi.read32(0), Ok(0));
+        assert_eq!(spi.read32(12).unwrap() & (1 << 22), 0);
+        assert_ne!(spi.read32(0x14).unwrap() & (1 << 9), 0); // MODF
+        spi.write32(0x18, 1 << 9).unwrap();
+        assert_eq!(spi.read32(0x14).unwrap() & (1 << 9), 0);
+
+        // Re-enable with SSI=1; send 20 bytes without reading RXDR -> no OVR, no RXP.
+        spi.write32(12, (1 << 26) | (1 << 22) | (1 << 17)).unwrap();
+        spi.write32(0, 0x1201).unwrap(); // SSI | CSTART | SPE
+        for b in 0..20u8 {
+            spi.write8(0x20, b).unwrap();
+            spi.advance_kernel_clocks(16);
+        }
+        assert_eq!(spi.read32(0x14).unwrap() & (64 | 1), 0); // no OVR, no RXP
+        assert_eq!(spi.read8(0x30), Err(State));
+    }
+    assert_eq!(seen.len(), 20);
+
+    // Hardware-NSS (SSM=0): external NSS pulled low while enabled triggers MODF.
+    let mut spi = Spi::new(|b| b);
+    spi.write32(12, 1 << 22).unwrap();
+    spi.write32(0, 0x201).unwrap();
+    spi.set_nss_low(true);
+    assert_eq!(spi.read32(0), Ok(0));
+    assert_eq!(spi.read32(12).unwrap() & (1 << 22), 0);
+    assert_ne!(spi.read32(0x14).unwrap() & (1 << 9), 0);
+}

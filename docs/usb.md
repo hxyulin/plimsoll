@@ -8,10 +8,13 @@ traffic, battery charging, electrical timing and OTG negotiation.
 
 ## Reset and host input
 
-Core reset via GRSTCTL.CSRST and FIFO flushes finish synchronously. Core reset retains
-GCCFG, DSPD, SDIS and the two clock gate selections per §62.14.5. Unspecified GCCFG
-status bits read as zero. GOTGINT stays clear in the absence of OTG negotiation.
-The host does not supply descriptors or choose the device address.
+Core reset via GRSTCTL.CSRST and FIFO flushes finish synchronously. Flushing a TX FIFO
+(`GRSTCTL.TXFFLSH` without `CSRST`) while any bound IN endpoint still has `EPENA = 1`
+returns `RegisterError::State` atomically per §§62.14.5 and 62.15.6; software must set
+`SNAK` (latching `DIEPINT.INEPNE`) and `EPDIS` first. Core reset retains GCCFG, DSPD,
+SDIS and the two clock gate selections per §62.14.5. Unspecified GCCFG status bits read
+as zero. GOTGINT stays clear in the absence of OTG negotiation. The host does not supply
+descriptors or choose the device address.
 
 1. Select GUSBCFG.FDMOD and PHYSEL. Set GCCFG.PWRDWN and DCFG.DSPD = 3.
    Use the B-session override or enable VBUS detection with host power present.
@@ -36,11 +39,13 @@ The host does not supply descriptors or choose the device address.
 | 0xe00 | PCGCCTL clock gates |
 | 0x1000 + 0x1000n | IN data words for endpoint n. Read shared OUT payloads at 0x1000. |
 
-Program one packet per transfer, up to 64 bytes. Use EP0 for control, with packet size
-selected by DIEPCTL0. Use bulk or interrupt endpoints elsewhere. Program packet size,
-transfer size, EPENA and CNAK for each data transfer. EP0 accepts a zero-length OUT
-status stage without a data buffer. FIFO capacities are in words. The model keeps
-separate queues and assumes software assigns nonoverlapping RAM regions.
+EP0 supports single-packet control transfers up to its programmed MPS. Bulk and interrupt
+endpoints support multi-packet transfers (`PKTCNT >= 1`, `XFRSIZ <= PKTCNT * MPS`),
+terminating OUT transfers early on a short packet or zero-length packet and latching IN
+`XFRC` on the final acknowledged packet. Program packet size, transfer size, EPENA and
+CNAK for each data transfer. EP0 accepts a zero-length OUT status stage without a data
+buffer. FIFO capacities are in words. The model keeps separate queues and assumes software
+assigns nonoverlapping RAM regions.
 
 `deliver_out` and `deliver_setup` enqueue a status, little-endian payload words and a
 completion status. GRXSTSR peeks. GRXSTSP pops. Drain the reported payload rounded up to

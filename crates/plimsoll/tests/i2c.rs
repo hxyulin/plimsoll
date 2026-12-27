@@ -137,3 +137,43 @@ fn disabling_drops_a_pending_read_without_inventing_a_stop_or_target_byte() {
     assert_eq!(bus.target().reads, 0);
     assert_eq!(bus.target().stops, 0);
 }
+
+#[test]
+fn bus_errors_arbitration_loss_busy_line_and_clock_stretch_follow_i2c_v2() {
+    let mut bus = I2c::new(Target::default());
+    bus.write32(0, 0x81).unwrap(); // PE | ERRIE
+    // Wedged SDA (bus busy) makes START fail with ARLO without invoking target.
+    bus.set_bus_busy(true);
+    assert_ne!(bus.read32(0x18).unwrap() & (1 << 15), 0); // BUSY
+    bus.write32(4, 0x0201_206c).unwrap();
+    assert_ne!(bus.read32(0x18).unwrap() & (1 << 9), 0); // ARLO
+    assert!(bus.interrupt_pending());
+    assert!(bus.target().starts.is_empty());
+    bus.write32(0x1c, 1 << 9).unwrap();
+    assert!(!bus.interrupt_pending());
+    bus.set_bus_busy(false);
+
+    // Clock stretching withholds TXIS until released.
+    bus.set_clock_stretch(true);
+    bus.write32(4, 0x0201_206c).unwrap();
+    assert_eq!(bus.read32(0x18).unwrap() & 2, 0); // TXIS withheld
+    assert_eq!(bus.write8(0x28, 1), Err(State));
+    bus.set_clock_stretch(false);
+    assert_ne!(bus.read32(0x18).unwrap() & 2, 0); // TXIS visible
+
+    // Bus error aborts active transfer, raises BERR and ERRIE interrupt.
+    bus.inject_bus_error();
+    assert_ne!(bus.read32(0x18).unwrap() & (1 << 8), 0); // BERR
+    assert_eq!(bus.read32(0x18).unwrap() & (1 << 15), 0); // BUSY cleared
+    assert!(bus.interrupt_pending());
+    assert_eq!(bus.target().stops, 1);
+    bus.write32(0x1c, 1 << 8).unwrap();
+    assert!(!bus.interrupt_pending());
+
+    // Mid-transfer arbitration loss also aborts and raises ARLO.
+    bus.write32(4, 0x0201_206c).unwrap();
+    bus.inject_arbitration_lost();
+    assert_ne!(bus.read32(0x18).unwrap() & (1 << 9), 0);
+    assert!(bus.interrupt_pending());
+    assert_eq!(bus.target().stops, 2);
+}

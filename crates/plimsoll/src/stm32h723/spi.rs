@@ -6,14 +6,20 @@ use std::collections::VecDeque;
 
 const SPE: u32 = 1;
 const CSTART: u32 = 1 << 9;
+const SSI: u32 = 1 << 12;
+const COMM_TX_ONLY: u32 = 1 << 17;
+const COMM_MASK: u32 = 3 << 17;
 const MASTER: u32 = 1 << 22;
+const SSM: u32 = 1 << 26;
 const EOT: u32 = 8;
 const TXTF: u32 = 16;
 const OVR: u32 = 64;
+const MODF: u32 = 1 << 9;
 const TXC: u32 = 1 << 12;
 const DEPTH: usize = 16;
 
-/// Full-featured SPI master with eight-bit full-duplex frames and peripheral-relative offsets.
+/// Full-featured SPI master with eight-bit full-duplex or simplex TX frames and
+/// peripheral-relative offsets.
 ///
 /// The peer exchanges logical bytes at frame completion. The caller owns chip select, pin
 /// routing and the clock source. No CRC, DMA or system-clock races (ES0491 Rev 9 §2.21).
@@ -28,6 +34,7 @@ pub struct Spi<P> {
     flags: u32,
     remaining: u32,
     phase: u32,
+    nss_low: bool,
     tx: VecDeque<u8>,
     rx: VecDeque<u8>,
 }
@@ -45,9 +52,29 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
             flags: 0,
             remaining: 0,
             phase: 0,
+            nss_low: false,
             tx: VecDeque::new(),
             rx: VecDeque::new(),
         }
+    }
+
+    /// Drive the external NSS input pin. Asserting NSS low while enabled in hardware-NSS master
+    /// mode (`SSM == 0 && MASTER == 1`) triggers a mode fault (`MODF`, RM0468 §55.4.12).
+    pub fn set_nss_low(&mut self, low: bool) {
+        self.nss_low = low;
+        if low && self.cr1 & SPE != 0 && self.cfg2 & SSM == 0 && self.cfg2 & MASTER != 0 {
+            self.trigger_modf();
+        }
+    }
+
+    fn trigger_modf(&mut self) {
+        self.flags |= MODF;
+        self.cr1 &= !(SPE | CSTART);
+        self.cfg2 &= !MASTER;
+        self.tx.clear();
+        self.rx.clear();
+        self.phase = 0;
+        self.remaining = 0;
     }
 
     fn status(&self) -> u32 {
@@ -115,6 +142,14 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
                     if self.cfg2 & MASTER == 0 {
                         return Err(Configuration);
                     }
+                    // RM0468 §55.4.12: internal NSS low (SSM=1, SSI=0) or hardware NSS low
+                    // (SSM=0, nss_low=true) while enabling master mode triggers MODF.
+                    if (self.cfg2 & SSM != 0 && value & SSI == 0)
+                        || (self.cfg2 & SSM == 0 && self.nss_low)
+                    {
+                        self.trigger_modf();
+                        return Ok(());
+                    }
                     if self.cr1 & SPE == 0 || self.remaining == 0 && self.size != 0 {
                         if self.flags & EOT != 0 {
                             return Err(State);
@@ -128,7 +163,12 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
             4 if value <= 0xffff => self.size = value,
             // RM0468 §55.11.3 requires the reset CRCSIZE while CRCEN is clear.
             8 if value & !0x7000_01e0 == 0x0007_0007 => self.cfg1 = value,
-            12 if value & !0xf7c0_8000 == 0 && value & MASTER != 0 => self.cfg2 = value,
+            12 if value & !0xf7c2_8000 == 0
+                && value & MASTER != 0
+                && matches!(value & COMM_MASK, 0 | COMM_TX_ONLY) =>
+            {
+                self.cfg2 = value
+            }
             0x10 if value & !0x7ff == 0 => self.ier = value,
             0x18 if value & !0xff8 == 0 => self.flags &= !value,
             4 | 8 | 12 | 0x10 | 0x18 => return Err(Configuration),
@@ -185,10 +225,12 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
             self.phase = 0;
             self.tx.pop_front();
             let reply = (self.exchange)(byte);
-            if self.rx.len() == DEPTH {
-                self.flags |= OVR;
-            } else {
-                self.rx.push_back(reply);
+            if self.cfg2 & COMM_MASK != COMM_TX_ONLY {
+                if self.rx.len() == DEPTH {
+                    self.flags |= OVR;
+                } else {
+                    self.rx.push_back(reply);
+                }
             }
             if self.size != 0 {
                 self.remaining -= 1;

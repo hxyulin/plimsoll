@@ -11,7 +11,9 @@ pub use dma_dual::{DmaController, DmaMemory};
 pub use fdcan_bank::FdcanBank;
 pub use gpio_banks::{GpioBanks, PinLevel};
 pub use serial_bank::SerialBank;
-pub use system::{Crs, Dbgmcu, FlashCtrl, Mpu, MpuAccess, OctoSpim, Region, Rng, Scb, SystemBlock};
+pub use system::{
+    CacheHazard, Crs, Dbgmcu, FlashCtrl, Mpu, MpuAccess, OctoSpim, Region, Rng, Scb, SystemBlock,
+};
 
 use super::{
     Adc1, CanFrame, CanLevel, Exception, Exti, FdcanRecovery, I2c, I2cTarget, Iwdg, Nvic, OctoSpi,

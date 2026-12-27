@@ -45,14 +45,16 @@ to their configured capacity, pads short Tx storage with 0xCC and discards exces
 F0DS controls FIFO 0 and F1DS controls FIFO 1 by assumption. The descriptions in §61.5.33
 swap the FIFO numbers. The current timestamp represents SOF for the atomic exchange.
 
-The error input represents a nominal dominant bit sampled recessive (§61.5.13).
-Assume ordinary CAN fault confinement with no exceptional cases. Each failure adds eight
-to TEC and one to CEL. Successful transmission subtracts one from nonzero TEC.
-Warning starts at 96, passive at 128 and bus-off at 256. IR records both status edges.
-CEL saturates at 255 and another increment raises ELO (§§61.5.12–15). Only transmit
-errors are supplied. REC counts completed idle groups during recovery. Reading the
-eighth count bit at 128 through RP, retaining the last representable TEC on overflow
-and keeping CEL across recovery are assumptions.
+`tx_bit_error` models a nominal dominant bit sampled recessive (§61.5.13): each failure
+adds eight to TEC and one to CEL, advancing through warning (96), passive (128) and
+bus-off (256). `tx_ack_error` models a missing ACK (LEC = 3, ISO 11898-1 §12.1.4.2): TEC
+increments only while below Error-Passive (128) and never triggers bus-off, keeping TXBRP
+pending. `rx_error(lec)` increments REC up to the Error-Passive ceiling (`RP = 1`, 128)
+without bus-off; successful receptions clear RP or decrement REC. Successful transmission
+subtracts one from nonzero TEC. IR records error status edges. CEL saturates at 255 and
+raises ELO (§§61.5.12–15). `DBTP` rejects `DSJW > DTSEG2`, and `timestamp_valid_for_brs()`
+flags the §61.5.8 conflict between `TSCC.TSS = 1` and `CCCR.BRSE = 1`. REC counts
+completed idle groups during bus-off recovery.
 
 Bus-off sets INIT. Clear INIT without setting CCE to preserve the retry. The existing
 [recovery model](../crates/plimsoll/src/stm32h723/fdcan.rs) waits for 129 groups of

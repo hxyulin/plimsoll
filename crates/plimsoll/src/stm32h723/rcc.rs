@@ -75,6 +75,7 @@ pub struct Rcc {
     pwr_cr1: u32,
     pwr_cr3: u32,
     d3cr: u32,
+    manual_ready: bool,
 }
 
 impl Rcc {
@@ -98,7 +99,128 @@ impl Rcc {
             pwr_cr1: 0xf000_c000,
             pwr_cr3: 0x46,
             d3cr: 0x4000,
+            manual_ready: false,
         }
+    }
+
+    /// Control whether oscillator, PLL and VOS ready flags assert synchronously on write
+    /// (`false`, default) or wait for [`Self::complete_ready`] (`true`) to test polling loops.
+    pub fn set_manual_ready(&mut self, manual: bool) {
+        self.manual_ready = manual;
+    }
+
+    /// Assert ready flags for all currently enabled oscillators, PLLs and voltage scale.
+    pub fn complete_ready(&mut self) {
+        let enabled = self.cr & (PLLS | HSE | HSI48 | CSI | HSI);
+        let ready = ((enabled & (PLLS | HSE | HSI48 | CSI)) << 1) | ((enabled & HSI) << 2);
+        self.cr = (self.cr & !0x2a02_2104) | ready;
+        if self.pwr_cr3 & 7 == 2 {
+            self.d3cr |= 0x2000;
+        }
+    }
+
+    /// Active voltage scaling level (`0` = VOS0, `1` = VOS1, `2` = VOS2, `3` = VOS3; RM0468 §6.8.6).
+    pub fn vos_level(&self) -> u8 {
+        match (self.d3cr >> 14) & 3 {
+            0 => 0,
+            3 => 1,
+            2 => 2,
+            _ => 3,
+        }
+    }
+
+    /// Verify `FLASH_ACR.{LATENCY, WRHIGHFREQ}` against current `HCLK` (`AXI`) frequency and
+    /// voltage scale per STM32H723 RM0468 Rev 3 Table 17 (§4.3.8).
+    ///
+    /// # Errors
+    /// Returns [`RegisterError::State`] if `HCLK` exceeds the active VOS ceiling or if `LATENCY`
+    /// (`[3:0]`) or `WRHIGHFREQ` (`[5:4]`) is below the required minimum.
+    pub fn check_flash_acr(&self, flash_acr: u32) -> Result<(), RegisterError> {
+        let hclk = self.hclk_hz();
+        let latency = flash_acr & 0xf;
+        let wrhighfreq = (flash_acr >> 4) & 3;
+        let (max_hz, req_lat, req_wr) = match self.vos_level() {
+            0 => {
+                let (l, w) = if hclk <= 70_000_000 {
+                    (0, 0)
+                } else if hclk <= 140_000_000 {
+                    (1, 1)
+                } else if hclk <= 210_000_000 {
+                    (2, 2)
+                } else {
+                    (3, 3)
+                };
+                (275_000_000u64, l, w)
+            }
+            1 => {
+                let (l, w) = if hclk <= 67_000_000 {
+                    (0, 0)
+                } else if hclk <= 133_000_000 {
+                    (1, 1)
+                } else {
+                    (2, 2)
+                };
+                (200_000_000u64, l, w)
+            }
+            2 => {
+                let (l, w) = if hclk <= 50_000_000 {
+                    (0, 0)
+                } else if hclk <= 100_000_000 {
+                    (1, 1)
+                } else {
+                    (2, 2)
+                };
+                (150_000_000u64, l, w)
+            }
+            _ => {
+                let (l, w) = if hclk <= 45_000_000 { (0, 0) } else { (1, 1) };
+                (85_000_000u64, l, w)
+            }
+        };
+        if hclk > max_hz || latency < req_lat || wrhighfreq < req_wr {
+            return Err(RegisterError::State);
+        }
+        Ok(())
+    }
+
+    /// Verify `PLLCFGR.{PLLxRGE, PLLxVCOSEL}` against input reference and VCO frequencies for
+    /// PLL `index` (`0` = PLL1, `1` = PLL2, `2` = PLL3; RM0468 Rev 3 §8.7.11, DS13313 Table 42).
+    ///
+    /// # Errors
+    /// Returns [`RegisterError::Configuration`] if `index >= 3`, `DIVM == 0`, the reference clock
+    /// lies outside `PLLxRGE`, or the VCO frequency lies outside `PLLxVCOSEL`.
+    pub fn check_pll_bounds(&self, index: usize) -> Result<(), RegisterError> {
+        if index >= 3 {
+            return Err(RegisterError::Configuration);
+        }
+        let div_m = self.div_m(index);
+        if div_m == 0 {
+            return Err(RegisterError::Configuration);
+        }
+        let osc = self.oscillator_hz(self.pll_source & 3);
+        let ref_hz = osc / u64::from(div_m);
+        let rge = (self.pll_config >> (2 + 4 * index)) & 3;
+        let (rge_min, rge_max) = match rge {
+            0 => (1_000_000, 2_000_000),
+            1 => (2_000_000, 4_000_000),
+            2 => (4_000_000, 8_000_000),
+            _ => (8_000_000, 16_000_000),
+        };
+        if !(rge_min..=rge_max).contains(&ref_hz) {
+            return Err(RegisterError::Configuration);
+        }
+        let n = (self.dividers[index] & 511) + 1;
+        let vco_hz = osc * u64::from(n) / u64::from(div_m);
+        let medium = (self.pll_config >> (1 + 4 * index)) & 1 != 0;
+        let (vco_min, vco_max) = if medium {
+            (150_000_000, 420_000_000)
+        } else {
+            (192_000_000, 836_000_000)
+        };
+        if !(vco_min..=vco_max).contains(&vco_hz) {
+            return Err(RegisterError::Configuration);
+        }
+        Ok(())
     }
 
     /// Restore system defaults and accumulate reset flags. CR3 survives system reset.
@@ -276,7 +398,8 @@ impl Rcc {
                 if self.pwr_cr3 & 7 != 2 {
                     return Err(RegisterError::State);
                 }
-                self.d3cr = (value & 0xc000) | 0x2000;
+                let ready = if self.manual_ready { 0 } else { 0x2000 };
+                self.d3cr = (value & 0xc000) | ready;
             }
             _ => return Err(RegisterError::Access),
         }
@@ -334,7 +457,13 @@ impl Rcc {
                 }
             }
         }
-        let ready = ((next & (PLLS | HSE | HSI48 | CSI)) << 1) | ((next & HSI) << 2);
+        let ready = if self.manual_ready {
+            // Preserve ready bits only for sources that were already ready and stay enabled.
+            let enabled_ready = ((next & (PLLS | HSE | HSI48 | CSI)) << 1) | ((next & HSI) << 2);
+            self.cr & enabled_ready
+        } else {
+            ((next & (PLLS | HSE | HSI48 | CSI)) << 1) | ((next & HSI) << 2)
+        };
         let divided = (next ^ self.cr) & HSIDIV != 0 || self.cr & 32 != 0;
         self.cr = next | ready | (u32::from(divided) << 5);
         Ok(())
@@ -342,16 +471,17 @@ impl Rcc {
 
     fn oscillator_hz(&self, source: u32) -> u64 {
         match source {
-            0 if self.cr & HSI != 0 => 64_000_000 >> ((self.cr >> 3) & 3),
-            1 if self.cr & CSI != 0 => 4_000_000,
-            2 if self.cr & HSE != 0 => self.hse_hz.into(),
+            0 if self.cr & (HSI | 4) == (HSI | 4) => 64_000_000 >> ((self.cr >> 3) & 3),
+            1 if self.cr & (CSI | (CSI << 1)) == (CSI | (CSI << 1)) => 4_000_000,
+            2 if self.cr & (HSE | (HSE << 1)) == (HSE | (HSE << 1)) => self.hse_hz.into(),
             _ => 0,
         }
     }
 
     fn pll_hz(&self, i: usize, q: bool) -> u64 {
         let output = 1 << (16 + 3 * i + usize::from(q));
-        if !self.pll_on(i) || self.pll_config & output == 0 {
+        let ready = (PLL1 << (2 * i + 1)) & self.cr != 0;
+        if !self.pll_on(i) || !ready || self.pll_config & output == 0 {
             return 0;
         }
         let div = self.dividers[i];

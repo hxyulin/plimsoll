@@ -233,3 +233,45 @@ fn successful_retries_clear_passive_and_warning_and_the_log_saturates_across_rec
     assert_eq!(d.read32(0x4000_a040).unwrap(), 255 << 16);
     assert_eq!(d.read32(0x4000_a040).unwrap(), 0);
 }
+
+#[test]
+fn missing_ack_stops_at_error_passive_without_bus_off_and_rec_recovers_on_rx() {
+    let mut d = configured();
+    queue(&mut d);
+    for _ in 0..40 {
+        d.tx_ack_error().unwrap();
+    }
+    // ISO 11898-1 §12.1.4.2: ACK errors stall at Error-Passive (TEC = 128), never Bus-Off.
+    assert_eq!(d.read32(0x4000_a040).unwrap() & 255, 128);
+    let psr = d.read32(0x4000_a044).unwrap();
+    assert_eq!(psr & 0xe7, 0x60 | 3); // EW | EP, BO clear, LEC = 3 (ACK error)
+    assert_eq!(d.read32(0x4000_a0cc).unwrap(), 3); // TXBRP preserved
+
+    // RX errors advance REC up to Error-Passive (RP = 1) without Bus-Off, then recover on RX.
+    for _ in 0..130 {
+        d.rx_error(1).unwrap();
+    }
+    let ecr = d.read32(0x4000_a040).unwrap();
+    assert_eq!((ecr >> 8) & 0xff, 0xff); // REC=127, RP=1
+    assert_eq!(d.arbitrate(Some(&classic(0x10))).unwrap(), None);
+    let ecr_after_rx = d.read32(0x4000_a040).unwrap();
+    assert_eq!((ecr_after_rx >> 8) & 0xff, 127); // RP cleared, REC=127
+    assert_eq!(d.arbitrate(Some(&classic(0x10))).unwrap(), None);
+    assert_eq!((d.read32(0x4000_a040).unwrap() >> 8) & 0xff, 126);
+}
+
+#[test]
+fn dbtp_rejects_dsjw_above_dtseg2_and_flags_brs_timestamp_conflict() {
+    let mut d = Fdcan1::default();
+    d.write32(0x4000_a018, 3).unwrap();
+    // DSJW=4 > DTSEG2=2 must be rejected atomically.
+    assert!(d.write32(0x4000_a00c, (2 << 4) | 4).is_err());
+    assert_eq!(d.read32(0x4000_a00c).unwrap(), 0xa33);
+    // Valid DBTP: DSJW=2 <= DTSEG2=2.
+    d.write32(0x4000_a00c, (2 << 4) | 2).unwrap();
+    // Internal timestamps (TSCC=1) conflict with BRSE=1 (RM0468 §61.5.8).
+    d.write32(0x4000_a020, 1).unwrap();
+    assert!(d.timestamp_valid_for_brs());
+    d.write32(0x4000_a018, 0x303).unwrap();
+    assert!(!d.timestamp_valid_for_brs());
+}

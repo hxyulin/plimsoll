@@ -170,10 +170,15 @@ impl Fdcan1 {
                 let rec = if self.recovery.phase == Phase::Recovering {
                     129 - self.recovery.groups_left
                 } else {
-                    0
+                    (self.regs[ECR] >> 8) & 127
                 };
-                let value = self.regs[ECR] | rec << 8;
-                self.regs[ECR] &= 255;
+                let rp = if self.recovery.phase == Phase::Recovering {
+                    0
+                } else {
+                    self.regs[ECR] & (1 << 15)
+                };
+                let value = (self.regs[ECR] & !0xff00) | (rec << 8) | rp;
+                self.regs[ECR] &= 0xffff;
                 value
             }
             0 | 1 | DBTP | TEST | TSCC | TSCV | TDCR | IE | ILS | ILE | GFC | SIDFC | XIDFC
@@ -259,7 +264,7 @@ impl Fdcan1 {
             _ => {
                 let valid = match reg {
                     TEST => value == 0,
-                    DBTP => value & !0x1f_1fff == 0,
+                    DBTP => value & !0x1f_1fff == 0 && (value & 15) <= ((value >> 4) & 15),
                     TDCR => value & !0x7f7f == 0,
                     TSCC => value <= 1,
                     GFC => value <= 63,
@@ -309,17 +314,82 @@ impl Fdcan1 {
     }
 
     fn error_state(&self) -> u32 {
-        match self.regs[ECR] & 255 {
-            0..=95 => 0,
-            96..=127 => 0x40,
-            _ => 0x60,
-        }
+        let tec = self.regs[ECR] & 255;
+        let rec = (self.regs[ECR] >> 8) & 127;
+        let rp = self.regs[ECR] & (1 << 15) != 0;
+        let ep = tec >= 128 || rp;
+        let ew = tec >= 96 || rec >= 96 || rp;
+        (u32::from(ew) << 6) | (u32::from(ep) << 5)
     }
 
     fn set_tec(&mut self, count: u32) {
         let old = self.error_state();
         self.regs[ECR] = self.regs[ECR] & !255 | count;
         self.recovery.flags |= (old ^ self.error_state()) << 18;
+    }
+
+    /// Whether hardware timestamping is valid with the current bit-rate-switch setting
+    /// (RM0468 Rev 3 §61.5.8: internal timestamps `TSCC.TSS=1` must not be used with `BRSE=1`).
+    pub fn timestamp_valid_for_brs(&self) -> bool {
+        !(self.regs[TSCC] == 1 && self.regs[CCCR] & BRSE != 0)
+    }
+
+    /// Fail one pending transmission with a missing ACK (`LEC = 3`, ISO 11898-1 §12.1.4.2).
+    ///
+    /// Unlike bit errors, missing ACKs increment `TEC` only while below Error-Passive (`128`)
+    /// and never force Bus-Off, leaving the frame queued in `TXBRP`.
+    ///
+    /// # Errors
+    /// Requires a ready transmitter and a valid pending element.
+    pub fn tx_ack_error(&mut self) -> Result<(), RegisterError> {
+        self.pending()?.ok_or(State)?;
+        self.recovery.flags |= PEA;
+        self.recovery.last_error = 3;
+        if self.regs[ECR] >> 16 == 255 {
+            self.recovery.flags |= ELO;
+        } else {
+            self.regs[ECR] += 1 << 16;
+        }
+        let tec = self.regs[ECR] & 255;
+        if tec < 128 {
+            self.set_tec(tec + 8);
+        }
+        Ok(())
+    }
+
+    /// Inject a receive protocol error (`lec` in `1..=6`: stuff, form, ack, bit1, bit0, crc).
+    ///
+    /// Increments `REC` up to the Error-Passive ceiling (`128`, setting `ECR.RP`) without
+    /// causing Bus-Off (RM0468 §61.5.12–13).
+    ///
+    /// # Errors
+    /// Requires a synchronized controller (`Idle` or `Hold`) and `lec` in `1..=6`.
+    pub fn rx_error(&mut self, lec: u8) -> Result<(), RegisterError> {
+        if !matches!(self.recovery.phase, Phase::Idle | Phase::Hold) {
+            return Err(State);
+        }
+        if !(1..=6).contains(&lec) {
+            return Err(Configuration);
+        }
+        self.recovery.flags |= PEA;
+        self.recovery.last_error = u32::from(lec);
+        if self.regs[ECR] >> 16 == 255 {
+            self.recovery.flags |= ELO;
+        } else {
+            self.regs[ECR] += 1 << 16;
+        }
+        let old = self.error_state();
+        let rp = self.regs[ECR] & (1 << 15) != 0;
+        let rec = (self.regs[ECR] >> 8) & 127;
+        if !rp {
+            if rec >= 127 {
+                self.regs[ECR] = (self.regs[ECR] & !0xff00) | (127 << 8) | (1 << 15);
+            } else {
+                self.regs[ECR] = (self.regs[ECR] & !0x7f00) | ((rec + 1) << 8);
+            }
+        }
+        self.recovery.flags |= (old ^ self.error_state()) << 18;
+        Ok(())
     }
 
     /// Fail one pending attempt with a nominal bit-zero error.
@@ -487,6 +557,15 @@ impl Fdcan1 {
                 self.recovery.flags |= flags << (4 * n);
             }
         }
+        let old = self.error_state();
+        let rp = self.regs[ECR] & (1 << 15) != 0;
+        let rec = (self.regs[ECR] >> 8) & 127;
+        if rp {
+            self.regs[ECR] = (self.regs[ECR] & !0xff00) | (127 << 8);
+        } else if rec > 0 {
+            self.regs[ECR] = (self.regs[ECR] & !0x7f00) | ((rec - 1) << 8);
+        }
+        self.recovery.flags |= (old ^ self.error_state()) << 18;
         self.success(frame.brs);
         if frame.fd {
             self.regs[PSR] = self.regs[PSR] & !0x1000 | 0x2000 | u32::from(frame.brs) << 12;

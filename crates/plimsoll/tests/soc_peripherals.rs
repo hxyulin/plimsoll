@@ -2,7 +2,8 @@
 //! DS13313 Rev 5 Table 8. PM0253 Rev 6 §§4.3, 4.5, 4.6.
 
 use plimsoll::stm32h723::soc::{
-    DmaController, DmaMemory, FdcanBank, GpioBanks, MpuAccess, PinLevel, SerialBank, SystemBlock,
+    CacheHazard, DmaController, DmaMemory, FdcanBank, GpioBanks, MpuAccess, PinLevel, SerialBank,
+    SystemBlock,
 };
 use plimsoll::stm32h723::{CanFrame, CanLevel, RegisterError, RxEvent};
 
@@ -417,4 +418,61 @@ fn queue_put_index_cycles_past_pending_entries_before_reusing_a_low_slot() {
     can.write32(b + 0xd0, 8).unwrap();
     assert_eq!(can.read32(b + 0xc4), Ok(0));
     assert_eq!(can.read32(b + 0xcc), Ok(14));
+}
+
+#[test]
+fn dma_coherency_checks_tcm_d2_clock_dcache_invalidation_and_mpu_regions() {
+    let mut s = SystemBlock::default();
+    // ITCM and DTCM are unreachable by DMA1/DMA2.
+    assert_eq!(
+        s.check_dma_coherency(0x0000_0100, 16, true),
+        Err(CacheHazard::TcmUnreachable)
+    );
+    assert_eq!(
+        s.check_dma_coherency(0x2000_0000, 64, true),
+        Err(CacheHazard::TcmUnreachable)
+    );
+    // D2 SRAM1 requires its AHB2 clock enabled.
+    assert_eq!(
+        s.check_dma_coherency(0x3000_0000, 32, false),
+        Err(CacheHazard::UnclockedD2Sram)
+    );
+    // With D-cache disabled, AXI SRAM and clocked D2 SRAM1 are safe.
+    assert_eq!(s.check_dma_coherency(0x2400_0000, 64, false), Ok(()));
+    assert_eq!(s.check_dma_coherency(0x3000_0000, 32, true), Ok(()));
+
+    // Enabling CCR.DC without invalidating all 256 sets x 4 ways flags UninvalidatedDcache.
+    s.write32(0xe000_ed14, 1 << 16).unwrap();
+    assert!(s.scb.dcache_enabled_without_invalidation());
+    assert_eq!(
+        s.check_dma_coherency(0x2400_0000, 64, true),
+        Err(CacheHazard::UninvalidatedDcache)
+    );
+
+    // Proper startup: sweep all 256 sets x 4 ways of DCISW, then enable CCR.DC.
+    let mut clean = SystemBlock::default();
+    for way in 0..4u32 {
+        for set in 0..256u32 {
+            clean
+                .write32(0xe000_ef60, (way << 30) | (set << 5))
+                .unwrap();
+        }
+    }
+    assert!(clean.scb.dcache_fully_invalidated());
+    clean.write32(0xe000_ed14, 1 << 16).unwrap();
+    assert!(!clean.scb.dcache_enabled_without_invalidation());
+    // Default memory map makes SRAM cacheable -> DMA hazard until marked Non-Cacheable in MPU.
+    assert_eq!(
+        clean.check_dma_coherency(0x3000_0000, 64, true),
+        Err(CacheHazard::CacheableDmaRegion)
+    );
+    // Configure MPU region 0: 0x3000_0000, 32 KiB (SIZE=14 -> 0x1d), TEX=1 C=0 B=0 (Non-Cacheable).
+    clean.write32(0xe000_ed9c, 0x3000_0010).unwrap();
+    clean.write32(0xe000_eda0, 0x0308_001d).unwrap();
+    clean.write32(0xe000_ed94, 5).unwrap(); // ENABLE | PRIVDEFENA
+    assert_eq!(clean.check_dma_coherency(0x3000_0000, 64, true), Ok(()));
+    assert_eq!(
+        clean.check_dma_coherency(0x2400_0000, 64, true),
+        Err(CacheHazard::CacheableDmaRegion)
+    );
 }

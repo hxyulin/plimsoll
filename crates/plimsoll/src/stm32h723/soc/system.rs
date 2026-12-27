@@ -27,6 +27,20 @@ pub struct Region {
     pub rasr: u32,
 }
 
+/// Architectural DMA and L1 D-cache coherency violation (PM0253 §4.5, AN4839).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheHazard {
+    /// DMA1/DMA2 cannot reach Cortex-M7 ITCM (`0x0000_0000..0x0001_0000`) or DTCM
+    /// (`0x2000_0000..0x2002_0000`).
+    TcmUnreachable,
+    /// D2 SRAM1 (`0x3000_0000..0x3000_8000`) was accessed by DMA without its AHB2 clock enabled.
+    UnclockedD2Sram,
+    /// `SCB.CCR.DC` was enabled without first invalidating all 256 sets × 4 ways via `DCISW`.
+    UninvalidatedDcache,
+    /// DMA touched a memory address that is Normal Cacheable while `SCB.CCR.DC == 1`.
+    CacheableDmaRegion,
+}
+
 impl Region {
     /// Whether XN forbids instruction fetches.
     pub fn execute_never(self) -> bool {
@@ -36,6 +50,19 @@ impl Region {
     /// Whether both inner and outer memory are Normal non-cacheable (PM0253 Table 91).
     pub fn non_cacheable(self) -> bool {
         matches!((self.rasr >> 19 & 7, self.rasr >> 16 & 3), (1 | 4, 0))
+    }
+
+    /// Whether the region is Strongly-Ordered or Device memory (PM0253 Table 91).
+    pub fn is_device(self) -> bool {
+        matches!(
+            (self.rasr >> 19 & 7, self.rasr >> 16 & 3),
+            (0, 0 | 1) | (2, 0)
+        )
+    }
+
+    /// Whether the region is Normal Cacheable memory (PM0253 Table 91).
+    pub fn cacheable(self) -> bool {
+        !self.non_cacheable() && !self.is_device()
     }
 }
 
@@ -73,6 +100,17 @@ impl Mpu {
                     rasr,
                 })
             })
+    }
+
+    /// Whether `addr` is Normal Cacheable under the active MPU regions or PM0253 Table 15 default
+    /// memory map (excluding Cortex-M7 ITCM/DTCM, which bypass the L1 cache).
+    pub fn is_cacheable(&self, addr: u32) -> bool {
+        if let Some(region) = self.region(addr) {
+            return region.cacheable();
+        }
+        // Default Cortex-M7 memory map: Code (0x0000_0000..0x2000_0000) and SRAM
+        // (0x2000_0000..0x4000_0000) are Normal Cacheable, except ITCM/DTCM.
+        !matches!(addr, 0x0000_0000..=0x0000_ffff | 0x2000_0000..=0x2001_ffff) && addr < 0x4000_0000
     }
 
     /// Check the MPU contribution to a single address in normal execution.
@@ -160,12 +198,30 @@ pub struct Scb {
     bfar: u32,
     csselr: u32,
     maintenance: Option<(u32, u32)>,
+    // 256 sets × 4 ways = 1,024 L1 D-cache lines invalidated via DCISW since reset.
+    dcache_inv_bits: [u64; 16],
+    dcache_enabled_dirty: bool,
 }
 
 impl Scb {
     /// Last write to ICIALLU, DCISW, DCIMVAC or DCCMVAC.
     pub fn last_maintenance(&self) -> Option<(u32, u32)> {
         self.maintenance
+    }
+
+    /// Whether the Cortex-M7 L1 data cache is currently enabled (`CCR.DC`, bit 16).
+    pub fn dcache_enabled(&self) -> bool {
+        self.ccr & (1 << 16) != 0
+    }
+
+    /// Whether all 256 sets × 4 ways of the 32 KiB L1 D-cache have been invalidated via `DCISW`.
+    pub fn dcache_fully_invalidated(&self) -> bool {
+        self.dcache_inv_bits.iter().all(|&word| word == u64::MAX)
+    }
+
+    /// Whether `CCR.DC` was ever transitioned from 0 to 1 before a full `DCISW` invalidation sweep.
+    pub fn dcache_enabled_without_invalidation(&self) -> bool {
+        self.dcache_enabled_dirty
     }
 
     /// Record a precise data access violation, including escalation when disabled.
@@ -214,7 +270,16 @@ impl Scb {
         match addr {
             0xe000_ed0c if v >> 16 != 0x05fa => {}
             0xe000_ed0c => self.aircr = masked(v & 0xffff, 0x704)? & 0x700,
-            0xe000_ed14 => self.ccr = masked(v, 0x7031b)?,
+            0xe000_ed14 => {
+                let next = masked(v, 0x7031b)?;
+                if self.ccr & (1 << 16) == 0
+                    && next & (1 << 16) != 0
+                    && !self.dcache_fully_invalidated()
+                {
+                    self.dcache_enabled_dirty = true;
+                }
+                self.ccr = next;
+            }
             0xe000_ed24 => self.shcsr = masked(v, 0x7_fd8b)?,
             0xe000_ed28 => self.cfsr &= !v,
             0xe000_ed2c => self.hfsr &= !v,
@@ -224,6 +289,13 @@ impl Scb {
             0xe000_ed88 if matches!(v, 0 | 0x0050_0000 | 0x00f0_0000) => self.cpacr = v,
             0xe000_ed88 => return Err(Configuration),
             0xe000_ef50 | 0xe000_ef5c | 0xe000_ef60 | 0xe000_ef68 => {
+                if addr == 0xe000_ef60 {
+                    // PM0253 §4.8.5 DCISW: way in bits [31:30], set in bits [12:5] (256 sets, 4 ways).
+                    let way = ((v >> 30) & 3) as usize;
+                    let set = ((v >> 5) & 0xff) as usize;
+                    let idx = way * 256 + set;
+                    self.dcache_inv_bits[idx / 64] |= 1 << (idx % 64);
+                }
                 self.maintenance = Some((addr, v));
             }
             _ => return Err(Access),
@@ -326,6 +398,13 @@ pub struct FlashCtrl {
     acr: u32,
 }
 
+impl FlashCtrl {
+    /// Current `FLASH_ACR` value (`LATENCY` in bits `[3:0]`, `WRHIGHFREQ` in bits `[5:4]`).
+    pub fn acr(&self) -> u32 {
+        self.acr
+    }
+}
+
 impl Default for FlashCtrl {
     fn default() -> Self {
         Self { acr: 0x37 }
@@ -352,6 +431,45 @@ pub struct SystemBlock {
 }
 
 impl SystemBlock {
+    /// Architectural DMA and L1 D-cache coherency oracle (PM0253 §4.5, AN4839).
+    ///
+    /// Rejects DMA1/DMA2 buffers in Cortex-M7 ITCM/DTCM, unclocked D2 SRAM1, any range that
+    /// touches Normal Cacheable memory while `SCB.CCR.DC == 1`, or any transfer after `CCR.DC`
+    /// was enabled without a complete 256-set × 4-way `DCISW` invalidation sweep.
+    pub fn check_dma_coherency(
+        &self,
+        addr: u32,
+        len: usize,
+        d2_sram1_clocked: bool,
+    ) -> Result<(), CacheHazard> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = u64::from(addr) + len as u64;
+        // ITCM (0x0000_0000..0x0001_0000) and DTCM (0x2000_0000..0x2002_0000) are CPU-local.
+        if (u64::from(addr) < 0x0001_0000 && end > 0)
+            || (u64::from(addr) < 0x2002_0000 && end > 0x2000_0000)
+        {
+            return Err(CacheHazard::TcmUnreachable);
+        }
+        if !d2_sram1_clocked && u64::from(addr) < 0x3000_8000 && end > 0x3000_0000 {
+            return Err(CacheHazard::UnclockedD2Sram);
+        }
+        if self.scb.dcache_enabled() {
+            if self.scb.dcache_enabled_without_invalidation() {
+                return Err(CacheHazard::UninvalidatedDcache);
+            }
+            let mut line = u64::from(addr & !31);
+            while line < end {
+                if self.mpu.is_cacheable(line as u32) {
+                    return Err(CacheHazard::CacheableDmaRegion);
+                }
+                line += 32;
+            }
+        }
+        Ok(())
+    }
+
     /// Read one implemented word. RNG_DR advances only on a successful read.
     pub fn read32(&mut self, addr: u32) -> Result<u32, RegisterError> {
         Ok(match addr {

@@ -20,9 +20,12 @@ any batch size. The peer sees each complete frame once. Disabling flushes both F
 The model counts a shifting byte against the 16-byte transmit capacity until it finishes.
 
 TSIZE zero selects continuous operation. A finite transfer sets TXTF on the last enqueue,
-then EOT and TXC on completion. IFCR clears latched flags. RXP and TXP follow FTHLV.
-See [RM0468 Rev 3 §§55.11–12][spi]. The byte boundary excludes clock edges, NSS behavior,
-inter-frame delays, DMA, CRC and transfer extensions. [ES0491 Rev 9 §2.21.3][errata]
+then EOT and TXC on completion. Simplex TX-only mode (`CFG2.COMM = 01`) transmits without
+filling RXDR or setting OVR. Enabling master mode with `SSM = 1, SSI = 0` or pulling
+external NSS low (`set_nss_low(true)`) with `SSM = 0` triggers a mode fault (`MODF`),
+clearing `SPE`, `CSTART`, `MASTER` and both FIFOs (§55.4.12). IFCR clears latched flags.
+RXP and TXP follow FTHLV. See [RM0468 Rev 3 §§55.11–12][spi]. The byte boundary excludes
+clock edges, inter-frame delays, DMA, CRC and transfer extensions. [ES0491 Rev 9 §2.21.3][errata]
 allows a TXP interrupt with SPE clear. Clock-ratio stalls and output truncation are excluded.
 
 The [SPI tests](../crates/plimsoll/tests/spi.rs) cover every MBR setting, partial frames,
@@ -41,8 +44,11 @@ can address another target or switch direction without a STOP.
 
 See [RM0468 Rev 3 §§52.4, 52.6–7][i2c]. TXE stays set between accesses. Disabling resets
 the controller state without synthesizing a target byte or STOP. TIMINGR and filters are
-stored. The model excludes line timing, arbitration, slave operation, ten-bit addressing,
-SMBus, DMA and [ES0491 Rev 9 §2.18][errata] electrical and timing faults.
+stored. `inject_bus_error`, `inject_arbitration_lost`, `set_bus_busy` and
+`set_clock_stretch` model discrete bus faults (`ISR.BERR`, `ISR.ARLO`, `ERRIE`, stuck
+`BUSY`, and withheld `TXIS`/`RXNE`/`TC`/`TCR` during SCL stretching). The model excludes
+analog rise/fall timing, slave operation, ten-bit addressing, SMBus, DMA and
+[ES0491 Rev 9 §2.18][errata] electrical timing faults.
 The [I2C tests](../crates/plimsoll/tests/i2c.rs) exercise all address encodings, both NACK
 sites, zero and 255-byte blocks and a write followed by repeated START and read.
 

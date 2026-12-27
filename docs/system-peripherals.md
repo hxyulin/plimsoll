@@ -31,8 +31,11 @@ detector on. Readiness and voltage changes are immediate.
 Enable the selected oscillator before enabling any PLL. Each running PLL locks its DIVM
 and the common source. Writes can still change other DIVM fields. An integer PLL output
 uses `source × N / (M × postdivider)`. Disabled sources or outputs yield zero. A switch to
-an unavailable system source fails. The model omits fractional operation, clock security,
-analog operating limits, flash wait states and oscillator startup delays.
+an unavailable system source fails. Call `set_manual_ready(true)` and `complete_ready()`
+to exercise oscillator and PLL readiness polling loops. `check_flash_acr(flash_acr)` checks
+FLASH_ACR `LATENCY` and `WRHIGHFREQ` against HCLK and VOS per RM0468 Table 17.
+`check_pll_bounds(index)` checks `PLLxRGE` and `PLLxVCOSEL` against the programmed dividers.
+The model omits fractional operation, clock security and physical crystal startup delays.
 
 `sysclk_hz` precedes D1CPRE. `hclk_hz` applies D1CPRE and HPRE, then `pclk1_hz` and
 `pclk2_hz` apply the D2 APB divisors. `tim_ker_hz(kind)` uses APB2 for TIM1 and APB1

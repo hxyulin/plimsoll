@@ -233,3 +233,56 @@ fn the_supply_must_be_configured_before_switching_and_a_disabled_output_cannot_d
     assert_eq!(r.write32(0x10, 3), Err(RegisterError::State));
     assert_eq!(r.sysclk_hz(), 16_000_000);
 }
+
+#[test]
+fn flash_latency_and_pll_bounds_follow_rm0468_tables() {
+    let mut r = Rcc::new(24_000_000);
+    // Reset defaults: VOS3, 64 MHz HCLK (> 45 MHz) -> requires LATENCY>=1, WRHIGHFREQ>=1.
+    assert_eq!(r.vos_level(), 3);
+    assert_eq!(r.check_flash_acr(0x00), Err(RegisterError::State));
+    assert_eq!(r.check_flash_acr(0x11), Ok(()));
+    assert_eq!(r.check_flash_acr(0x37), Ok(()));
+
+    // DM-MC02-style 520 MHz SYSCLK / 260 MHz HCLK at VOS0 (24 MHz HSE / 3 * 65 = 520 MHz).
+    r.write32(0x40c, 2).unwrap(); // LDOEN
+    r.write32(0x418, 0).unwrap(); // VOS0
+    assert_eq!(r.vos_level(), 0);
+    r.write32(0, 0x10001).unwrap(); // HSEON
+    r.write32(0x28, 0x0000_0032).unwrap(); // HSE, DIVM1=3 (ref = 8 MHz)
+    r.write32(0x2c, 0x0001_0008).unwrap(); // PLL1P enabled, RGE=2 (4..=8 MHz), wide VCO
+    r.write32(0x30, 64).unwrap(); // DIVN1=65 (VCO = 520 MHz), DIVP1=1
+    assert_eq!(r.check_pll_bounds(0), Ok(()));
+    r.write32(0, 0x0101_0001).unwrap(); // PLL1ON
+    r.write32(0x18, 8).unwrap(); // HPRE = /2 -> HCLK = 260 MHz
+    r.write32(0x10, 3).unwrap(); // SW = PLL1
+    assert_eq!(r.hclk_hz(), 260_000_000);
+
+    // RM0468 Table 17 VOS0 at 260 MHz (> 210 MHz) requires LATENCY >= 3 and WRHIGHFREQ >= 3.
+    assert_eq!(r.check_flash_acr(0x33), Ok(()));
+    assert_eq!(r.check_flash_acr(0x23), Err(RegisterError::State));
+    assert_eq!(r.check_flash_acr(0x32), Err(RegisterError::State));
+    assert_eq!(r.check_flash_acr(0x22), Err(RegisterError::State));
+
+    // Wrong PLL1RGE (expecting 1..=2 MHz while ref is 8 MHz) fails bounds check.
+    r.write32(0x10, 0).unwrap(); // back to HSI
+    r.write32(0, 0x10001).unwrap(); // PLL1 off
+    r.write32(0x2c, 0x0001_0000).unwrap(); // RGE=0 (1..=2 MHz)
+    assert_eq!(r.check_pll_bounds(0), Err(RegisterError::Configuration));
+    // Medium VCO (150..=420 MHz) rejects 520 MHz VCO.
+    r.write32(0x2c, 0x0001_000a).unwrap(); // RGE=2, VCOSEL=1 (medium)
+    assert_eq!(r.check_pll_bounds(0), Err(RegisterError::Configuration));
+}
+
+#[test]
+fn manual_ready_withholds_ready_flags_until_explicit_completion() {
+    let mut r = Rcc::new(25_000_000);
+    r.set_manual_ready(true);
+    r.write32(0x40c, 2).unwrap();
+    r.write32(0, 0x10001).unwrap(); // HSEON, HSERDY not set yet
+    assert_eq!(r.read32(0).unwrap() & (1 << 17), 0);
+    assert_eq!(r.write32(0x10, 2), Err(RegisterError::State));
+    r.complete_ready();
+    assert_ne!(r.read32(0).unwrap() & (1 << 17), 0);
+    r.write32(0x10, 2).unwrap();
+    assert_eq!(r.sysclk_hz(), 25_000_000);
+}

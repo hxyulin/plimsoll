@@ -23,8 +23,10 @@ const DISABLE: u32 = 1 << 30;
 const ENABLE: u32 = 1 << 31;
 const XFRC: u32 = 1;
 const STUP: u32 = 1 << 3;
+const INEPNE: u32 = 1 << 6;
 const TXFE: u32 = 1 << 7;
 const PACKET: u32 = 1 << 19;
+const PKTCNT_MASK: u32 = 0x3ff << 19;
 const SIZE: u32 = PACKET - 1;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -88,31 +90,45 @@ impl Endpoint {
         if value & CNAK != 0 {
             ctl &= !NAK;
         }
+        let mut int = self.int;
         if value & SNAK != 0 {
             ctl |= NAK;
+            if input {
+                int |= INEPNE;
+            }
         }
         if value & DISABLE != 0 {
             ctl &= !ENABLE;
-            self.int |= 2;
+            int |= 2;
         } else if ctl & ENABLE != 0 {
             if ctl & ACTIVE == 0 {
                 return Err(State);
             }
             let max = if n == 0 { 64 >> (ctl & 3) } else { ctl & 0x7ff };
-            if self.size & SIZE > max {
+            let pktcnt = (self.size & PKTCNT_MASK) >> 19;
+            if n == 0 {
+                if self.size & SIZE > max {
+                    return Err(Configuration);
+                }
+                if pktcnt == 0 && input {
+                    return Err(Configuration);
+                }
+            } else if pktcnt == 0 || self.size & SIZE > pktcnt * max {
                 return Err(Configuration);
-            }
-            if self.size & PACKET == 0 && (n != 0 || input) {
-                return Err(State);
             }
         }
         self.ctl = ctl;
+        self.int = int;
         Ok(())
     }
 
     fn program_size(&mut self, n: usize, input: bool, value: u32) -> Result<(), RegisterError> {
-        let setup = if n == 0 && !input { 3 << 29 } else { 0 };
-        if value & !(setup | PACKET | 0x7f) != 0 || value & SIZE > 64 {
+        if n == 0 {
+            let setup = if !input { 3 << 29 } else { 0 };
+            if value & !(setup | PACKET | 0x7f) != 0 || value & SIZE > 64 {
+                return Err(Configuration);
+            }
+        } else if value & !(PKTCNT_MASK | SIZE) != 0 {
             return Err(Configuration);
         }
         if self.ctl & ENABLE != 0 {
@@ -135,7 +151,7 @@ impl Endpoint {
     }
 }
 
-/// OTG_HS in full-speed programmed-I/O device mode, with one packet per transfer.
+/// OTG_HS in full-speed programmed-I/O device mode, with multi-packet Bulk/Interrupt transfers.
 ///
 /// Use peripheral-relative offsets. Host events include the handshake. Core reset and
 /// FIFO flushes complete synchronously. No DMA, host mode, isochronous traffic or PHY timing.
@@ -437,7 +453,20 @@ impl UsbOtgHs {
         })
     }
 
-    fn reset_control(&mut self, value: u32) {
+    fn reset_control(&mut self, value: u32) -> Result<(), RegisterError> {
+        // RM0468 §§62.14.5, 62.15.6: flushing a TX FIFO while a bound IN endpoint is still
+        // enabled (`EPENA=1`) without first setting `SNAK` -> `INEPNE` -> `EPDIS` wedges the
+        // endpoint on silicon. Reject atomically before clearing any FIFO.
+        if value & 0x20 != 0 && value & 1 == 0 {
+            let fifo = (value >> 6) & 31;
+            let active_in =
+                self.input.iter().enumerate().any(|(n, ep)| {
+                    ep.ctl & ENABLE != 0 && (fifo == 16 || self.fifo(n) as u32 == fifo)
+                });
+            if active_in {
+                return Err(State);
+            }
+        }
         if value & 1 != 0 {
             // CSRST preserves the PHY, disconnect and clock selections (§62.14.5).
             *self = Self {
@@ -460,6 +489,7 @@ impl UsbOtgHs {
                 }
             }
         }
+        Ok(())
     }
 
     /// Write a word, including interrupt acknowledgments and little-endian FIFO data.
@@ -481,7 +511,7 @@ impl UsbOtgHs {
                 if value & !0x8000_07f1 != 0 || fifo > 8 && fifo != 16 {
                     return Err(Configuration);
                 }
-                self.reset_control(value);
+                self.reset_control(value)?;
             }
             0x14 if value & 0x0003_0300 == 0 => self.events &= !value,
             0x18 if value & 0x0003_0301 == 0 => self.gintmsk = value,
@@ -617,24 +647,30 @@ impl UsbOtgHs {
             self.input[0].ctl = (self.input[0].ctl & !(STALL | ENABLE)) | NAK;
             self.input[0].size = 0;
             self.tx[0].clear();
-            (6, 4, 0)
+            (6, Some(4u32), 0)
         } else {
-            if !ep.ready() || data.len() > ep.max_packet(n) {
+            let mps = ep.max_packet(n);
+            if !ep.ready() || data.len() > mps {
                 return Err(State);
             }
             let pid = if n == 0 { DATA1 } else { ep.ctl & DATA1 };
-            if n != 0 || len != 0 || ep.size & PACKET != 0 {
-                if ep.ctl & ENABLE == 0 || ep.size & PACKET == 0 || ep.size & SIZE < len {
+            let mut transfer_done = true;
+            if n != 0 || len != 0 || ep.size & PKTCNT_MASK != 0 {
+                if ep.ctl & ENABLE == 0 || ep.size & PKTCNT_MASK == 0 || ep.size & SIZE < len {
                     return Err(State);
                 }
                 ep.size -= PACKET + len;
+                let rem_pkt = (ep.size & PKTCNT_MASK) >> 19;
+                transfer_done = rem_pkt == 0 || data.len() < mps;
             }
             if n != 0 {
                 ep.ctl ^= DATA1;
             }
-            (2, 3, pid)
+            (2, transfer_done.then_some(3), pid)
         };
-        ep.ctl |= NAK;
+        if done.is_some() {
+            ep.ctl |= NAK;
+        }
         self.rx
             .push_back((kind << 17) | pid | (len << 4) | n as u32);
         for chunk in data.chunks(4) {
@@ -642,7 +678,9 @@ impl UsbOtgHs {
             word[..chunk.len()].copy_from_slice(chunk);
             self.rx.push_back(u32::from_le_bytes(word));
         }
-        self.rx.push_back((done << 17) | n as u32);
+        if let Some(done) = done {
+            self.rx.push_back((done << 17) | n as u32);
+        }
         Ok(())
     }
 
@@ -653,22 +691,28 @@ impl UsbOtgHs {
         }
         let fifo = self.fifo(ep);
         let input = &mut self.input[ep];
-        let len = (input.size & SIZE) as usize;
+        let rem_bytes = (input.size & SIZE) as usize;
+        let rem_pkts = (input.size & PKTCNT_MASK) >> 19;
+        let mps = input.max_packet(ep);
+        let len = rem_bytes.min(mps);
         if !input.ready()
             || input.ctl & ENABLE == 0
-            || input.size & PACKET == 0
+            || rem_pkts == 0
             || self.tx[fifo].len() < len.next_multiple_of(4)
         {
             return None;
         }
         let mut packet: Vec<_> = self.tx[fifo].drain(..len.next_multiple_of(4)).collect();
         packet.truncate(len);
-        input.size = 0;
-        input.ctl = (input.ctl & !ENABLE) | NAK;
+        input.size -= PACKET + len as u32;
         if ep != 0 {
             input.ctl ^= DATA1;
         }
-        input.int |= XFRC;
+        if (input.size & PKTCNT_MASK) == 0 {
+            input.size = 0;
+            input.ctl = (input.ctl & !ENABLE) | NAK;
+            input.int |= XFRC;
+        }
         Some(packet)
     }
 }
