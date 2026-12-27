@@ -12,8 +12,10 @@ use embassy_stm32::usart;
 use embassy_stm32::usart::{Error, UartRx};
 use embassy_stm32::{bind_interrupts, dma, peripherals, rcc};
 
-#[cfg(feature = "duplex")]
+#[cfg(all(feature = "duplex", not(feature = "tx-dma")))]
 mod duplex;
+#[cfg(feature = "tx-dma")]
+mod tx_dma;
 
 bind_interrupts!(struct Irqs {
     USART3 => usart::InterruptHandler<peripherals::USART3>;
@@ -88,7 +90,9 @@ pub extern "C" fn probe() -> ! {
     let waker = unsafe { Waker::from_raw(raw(core::ptr::null())) };
     let cx = &mut Context::from_waker(&waker);
     marker::<0>(0);
-    #[cfg(feature = "duplex")]
+    #[cfg(feature = "tx-dma")]
+    tx_dma::overlap(scenario, &mut tx, &mut uart, first, next, cx);
+    #[cfg(all(feature = "duplex", not(feature = "tx-dma")))]
     duplex::overlap(scenario, &mut tx, &mut uart, first, cx);
     #[cfg(not(feature = "duplex"))]
     {
@@ -107,8 +111,9 @@ pub extern "C" fn probe() -> ! {
         };
         marker::<2>(outcome);
     }
+    #[cfg(not(feature = "tx-dma"))]
     wait(uart.read(next), false, cx).unwrap().unwrap();
-    #[cfg(feature = "duplex")]
+    #[cfg(all(feature = "duplex", not(feature = "tx-dma")))]
     {
         tx.blocking_write(&[0xc3]).unwrap();
         wait(tx.flush(), false, cx).unwrap().unwrap();

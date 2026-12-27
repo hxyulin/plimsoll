@@ -6,6 +6,7 @@ SECTIONS {
         /* RM0468 Rev 3 Table 140 */
         . = 0x08000000 + 27 * 4;
         LONG(DMA1_STREAM0 | 1)
+        LONG(DEFINED(DMA1_STREAM1) ? (DMA1_STREAM1 | 1) : 0)
         . = 0x08000000 + 55 * 4;
         LONG(USART3 | 1)
         /* Simulation metadata after the last vector. */

@@ -5,7 +5,7 @@ Rust toolchain, the `thumbv7em-none-eabihf` target, shasum and [Keel with MOV to
 The [runner](run.sh) builds a [standalone Rust guest](guest.rs) from its locked dependencies
 with LTO, overflow checks, one codegen unit and release optimization levels `s` and `3`.
 The `duplex` feature selects the [full-duplex schedules](duplex.rs) in a separate image.
-It prints the compiler version and the four image digests. This simulation image assumes host
+It prints the compiler version and the six image digests. This simulation image assumes host
 initialization and contains test breakpoints. Never flash it.
 
 **A passing replay reproduces known failures in embassy-stm32 0.6.0.** The [host](driver.rs)
@@ -64,6 +64,25 @@ The cancellation checks describe 0.6.0, which discards a byte that arrives betwe
 
 As a check on the cleanup sweep, a scratch copy of Embassy cleared TC only if it was set during
 cleanup. The sweep failed and the other tests passed.
+
+## Concurrent DMA write and read
+
+The `tx-dma` image runs [UartTx::write](tx_dma.rs) on DMA1 stream 1 beside stream 0's
+`read` or `read_until_idle`. The task polls both before the first grant. The second four-byte
+SRAM slot holds TX data. Each guest stage has a 4,096-instruction limit.
+
+- Either future can finish first. The idle case ends after two bytes. A separate four-byte
+  case leaves IRQs 11 and 12 pending together and checks both handlers before resuming.
+  A `flush()` immediately after the write waits for the last stop bit.
+- Drop the write after zero through four grants. In separate copies offer one more grant before
+  each cleanup instruction, including interrupt entry when pending. Across the five prefixes
+  this covers 1,114 boundaries at `s` and 1,084 at `3` for each read method. Reuse the same
+  source address immediately. Check every 8N1 sample for exactly the accepted prefix followed
+  by the replacement message. The original read must still complete.
+- With one RX byte received, grant two successful TX reads and fail the third. TEIF1 sets
+  and the [DMA handler][dma] panics at breakpoint 255 in exception 28. Only the two accepted
+  bytes transmit. This is a simulated bus error under the [atomic grant assumption](../../docs/dma.md).
+  No new lost wakeup appeared in these schedules.
 
 ## Scheduling and memory
 

@@ -19,5 +19,6 @@ build() {
 for opt in s 3; do
     build usart "$opt" ""
     build duplex "$opt" duplex
+    build tx-dma "$opt" tx-dma
 done
 sh probes/keel/run.sh "$probe" "$work"

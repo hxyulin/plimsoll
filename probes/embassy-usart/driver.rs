@@ -15,6 +15,7 @@ const ICR: u32 = 0x4000_4820;
 const STREAM: u32 = 0x4002_0010;
 const NDTR: u32 = 0x4002_0014;
 const DMA: u16 = 11;
+const TX_DMA: u16 = 12;
 const USART: u16 = 39;
 const FIRST: [u8; 4] = [0xa4, 0x61, 0x75, 0];
 const NEXT: [u8; 4] = [0x8d, 0x12, 0x34, 0x96];
@@ -112,6 +113,11 @@ impl Bus for Board<'_> {
             if addr == MARKER {
                 self.marker = Some(word(src));
             }
+        } else if let Some(slot) =
+            range(addr, SRAM + 8, src.len()).and_then(|r| self.sram[8..12].get_mut(r))
+        {
+            assert_eq!(self.case, Case::Duplex);
+            slot.copy_from_slice(src);
         } else if let Some(reg) = self.clocks.get_mut(&addr) {
             let value = word(src);
             *reg = match addr {
@@ -187,7 +193,7 @@ impl<'a> Board<'a> {
     fn step(&mut self, cpu: &mut Cpu) -> Result<Option<u8>, Fault> {
         let mask = cpu.interrupts_masked();
         if let Some((source, slot)) = self.io.select(mask) {
-            let Exception::External(irq @ (DMA | USART)) = source else {
+            let Exception::External(irq @ (DMA | TX_DMA | USART)) = source else {
                 panic!("{source:?}")
             };
             let handler = self.reg(slot);
@@ -813,5 +819,168 @@ fn a_cancelled_flush_leaves_its_interrupt_armed_and_wakes_the_task_once() {
         assert_eq!(board.reg(CR1) & 0x40, 0);
         board.send(&FIRST);
         board.check_reuse(&mut cpu, 4);
+    }
+}
+
+const OUT: [u8; 4] = [0x56, 0xa7, 0x21, 0x83];
+const TX_CR: u32 = 0x4002_0028;
+
+fn start_pair(flash: &[u8], order: u8, fixed: bool) -> (Board<'_>, Cpu) {
+    let (mut board, mut cpu) = Board::boot(flash, Case::Duplex);
+    board.sram[16] = 2 * order + u8::from(fixed);
+    board.expect_stage(&mut cpu, Some(0));
+    board.configured();
+    board.expect_stage(&mut cpu, Some(0xa0000));
+    assert_eq!(board.reg(CR3) & 0xc0, 0xc0);
+    assert_eq!(board.reg(NDTR), 4);
+    assert_eq!(board.reg(TX_CR + 4), 4);
+    assert_eq!(board.reg(TX_CR + 12), SRAM + 8);
+    assert!(board.handlers.is_empty());
+    (board, cpu)
+}
+
+impl Board<'_> {
+    fn tx_beat(&mut self, index: usize, fail: bool) -> bool {
+        let mut accessed = false;
+        let granted = self
+            .io
+            .grant_usart3_dma(
+                |a| {
+                    assert_eq!(a, SRAM + 8 + index as u32);
+                    accessed = true;
+                    (!fail).then_some(self.sram[8 + index])
+                },
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(granted, accessed);
+        granted
+    }
+
+    fn finish_rx(&mut self, fixed: bool, from: usize) {
+        self.send(&FIRST[from..if fixed { 4 } else { 2 }]);
+        if !fixed {
+            self.io.usart3_input(RxEvent::Idle).unwrap();
+        }
+    }
+
+    fn flush_pair(&mut self, cpu: &mut Cpu, bytes: &[u8]) {
+        self.expect_stage(cpu, Some(0x10000));
+        assert_eq!(self.reg(TX_CR) & 1, 0);
+        assert_eq!(self.reg(CR1) & 64, 64);
+        assert_eq!(self.reg(ISR) & 64, 0);
+        self.check_tx(bytes, 0..160 * bytes.len());
+        assert_eq!(self.reg(ISR) & 64, 64);
+    }
+
+    fn finish_pair(&mut self, cpu: &mut Cpu, n: usize, source: &[u8; 4]) {
+        self.expect_stage(cpu, None);
+        self.stopped();
+        self.check_rx_prefix(n);
+        assert_eq!(&self.sram[8..12], source);
+        assert_eq!(&self.sram[12..16], &[0xcc; 4]);
+        assert_eq!(self.reg(TX_CR) & 1, 0);
+    }
+}
+
+#[test]
+fn dma_write_and_read_finish_in_either_order_or_with_both_irqs_pending() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("tx-dma-{opt}.bin")).unwrap();
+        for fixed in [false, true] {
+            for order in 0..=2 {
+                let (mut board, mut cpu) = start_pair(&flash, order, fixed);
+                board.send(&FIRST[..1]);
+                assert!(board.tx_beat(0, false));
+                if order == 0 {
+                    board.finish_rx(fixed, 1);
+                    board.expect_stage(&mut cpu, Some(0xb0000));
+                }
+                for i in 1..4 {
+                    assert!(board.tx_beat(i, false));
+                }
+                if order == 2 {
+                    board.send(&FIRST[1..]);
+                    assert_eq!(board.reg(0xe000_e200) & 0x1800, 0x1800);
+                }
+                board.flush_pair(&mut cpu, &OUT);
+                if order == 2 {
+                    assert_eq!(board.handlers, [DMA, TX_DMA]);
+                }
+                if order == 1 {
+                    board.expect_stage(&mut cpu, Some(0xd0000));
+                    board.finish_rx(fixed, 1);
+                }
+                board.finish_pair(&mut cpu, if fixed || order == 2 { 4 } else { 2 }, &OUT);
+            }
+        }
+    }
+}
+
+fn restart_write(mut board: Board<'_>, mut cpu: Cpu, fixed: bool, n: usize) {
+    board.expect_stage(&mut cpu, Some(0xc0000));
+    assert_eq!(board.reg(TX_CR) & 1, 0);
+    assert!(!board.tx_beat(n, false));
+    board.expect_stage(&mut cpu, Some(0x10000));
+    for i in 0..4 {
+        assert!(board.tx_beat(i, false));
+    }
+    board.flush_pair(&mut cpu, &[&OUT[..n], &NEXT].concat());
+    board.expect_stage(&mut cpu, Some(0xd0000));
+    board.finish_rx(fixed, 1);
+    board.finish_pair(&mut cpu, if fixed { 4 } else { 2 }, &NEXT);
+}
+
+#[test]
+fn dropping_write_at_every_byte_and_granting_during_cleanup_preserves_the_wire_prefix() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("tx-dma-{opt}.bin")).unwrap();
+        for fixed in [false, true] {
+            let (start, cpu) = start_pair(&flash, 3, fixed);
+            let mut boundaries = 0;
+            for n in 0..=4 {
+                let (mut board, mut cpu) = (start.clone(), cpu.clone());
+                board.send(&FIRST[..1]);
+                for i in 0..n {
+                    assert!(board.tx_beat(i, false));
+                }
+                restart_write(board.clone(), cpu.clone(), fixed, n);
+                let mut steps = 0;
+                while board.marker.is_none() {
+                    let mut branch = board.clone();
+                    let extra = branch.tx_beat(n, false);
+                    restart_write(branch, cpu.clone(), fixed, n + usize::from(extra));
+                    assert_eq!(board.step(&mut cpu), Ok(None));
+                    steps += 1;
+                    assert!(steps < 4096);
+                }
+                assert_eq!(board.marker, Some(0xc0000));
+                boundaries += steps;
+            }
+            println!("opt={opt} fixed={fixed} TX cleanup grants at {boundaries} boundaries");
+        }
+    }
+}
+
+#[test]
+fn a_failed_tx_read_panics_in_stream_one_without_transmitting_the_failed_byte() {
+    for opt in ["s", "3"] {
+        let flash = std::fs::read(format!("tx-dma-{opt}.bin")).unwrap();
+        for fixed in [false, true] {
+            let (mut board, mut cpu) = start_pair(&flash, 1, fixed);
+            board.send(&FIRST[..1]);
+            for i in 0..3 {
+                assert!(board.tx_beat(i, i == 2));
+            }
+            assert_eq!(board.reg(0x4002_0000) & 0xf40, 0x600);
+            assert_eq!(board.reg(TX_CR) & 1, 0);
+            let stop = (0..4096).find_map(|_| board.step(&mut cpu).unwrap());
+            assert_eq!(stop, Some(255));
+            assert_eq!(cpu.ipsr(), 28);
+            board.check_tx(&OUT[..2], 0..320);
+            assert_eq!(board.reg(ISR) & 64, 64);
+            board.check_rx_prefix(1);
+            assert_eq!(board.reg(NDTR), 3);
+        }
     }
 }
