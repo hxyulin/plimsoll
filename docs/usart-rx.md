@@ -5,7 +5,7 @@
 [DMA1 stream 0](dma.md) through DMAMUX1 request 45. These are separate interrupt
 sources. DMA1 stream 0 uses IRQ 11. See [RM0468 Rev 3 Tables 7, 98 and 140][rm].
 
-UART5 uses the same register model at 0x40005000 with IRQ 53 and request 65.
+UART5 is receive-only here. It uses the same register model at 0x40005000 with IRQ 53 and request 65.
 Use `uart5_input` and `service_uart5_dma` for this instance. Both the request selector
 and the stream source address (UART5_RDR at 0x40005024) must match for service.
 The model declines mismatches. It excludes cross-peripheral reads.

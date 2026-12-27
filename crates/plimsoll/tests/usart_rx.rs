@@ -349,3 +349,30 @@ fn only_the_routed_receiver_supplies_dma() {
     assert_eq!(word(&mut io, 0x4000_4824), 7);
     assert_eq!(word(&mut io, 0x4000_501c) & 0x20, 0);
 }
+
+#[test]
+fn unsupported_uart5_formats_leave_the_receiver_unchanged() {
+    let mut io = Interrupts::default();
+    write(&mut io, 0x4000_500c, 640);
+    let before = io.clone();
+    assert!(
+        io.write(0x4000_5000, &0x2000_000du32.to_le_bytes())
+            .is_err()
+    );
+    assert_eq!(io, before);
+    write(&mut io, 0x4000_5004, 0x2000);
+    let before = io.clone();
+    for cr1 in [0x2000_0405u32, 0x2000_1005, 0x2000_1605] {
+        assert!(io.write(0x4000_5000, &cr1.to_le_bytes()).is_err());
+        assert_eq!(io, before);
+    }
+    let mut io = dbus();
+    let before = io.clone();
+    for bits in [0xc01, 0x1c00] {
+        assert_eq!(
+            io.uart5_input(RxEvent::Frame8E2(bits)),
+            Err(RegisterError::Configuration)
+        );
+        assert_eq!(io, before);
+    }
+}

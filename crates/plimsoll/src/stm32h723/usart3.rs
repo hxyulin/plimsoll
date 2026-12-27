@@ -177,7 +177,8 @@ impl<const BASE: u32> Serial<BASE> {
         match addr {
             CR1 => {
                 let interrupts = PEIE | IDLEIE | RXFNEIE | TCIE | TXFNFIE | TXFEIE;
-                if value & !(M0 | PCE | FIFOEN | RE | TE | UE | interrupts) != 0
+                if (BASE == 0x4000_5000 && value & TE != 0)
+                    || value & !(M0 | PCE | FIFOEN | RE | TE | UE | interrupts) != 0
                     || (value & UE != 0
                         && !matches!(
                             (value & (M0 | PCE), self.cr2, value & TE),
