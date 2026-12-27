@@ -25,6 +25,18 @@ prove-gpio:
 prove-gpiod:
     just _prove gpiod
 
+# Check DMA and SysTick preemption priorities, masking and retriggering.
+prove-nvic:
+    just _prove nvic
+
+# Check the 24-bit SysTick transition and a full reload period.
+prove-systick:
+    just _prove systick
+
+# Check a two-byte USART3 receive block with DMA bus faults.
+prove-dma:
+    just _prove dma
+
 # Prove one TIM2 edge for every valid 32-bit count, reload and channel 1 compare.
 prove-tim2:
     just _prove tim2
@@ -43,6 +55,10 @@ _prove model:
     tmp=$(mktemp -d "${RAMTMP:-${TMPDIR:-/tmp}}/plimsoll-proof.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     RUSTFLAGS=--edition=2024 kani --target-dir "$tmp" --output-format terse proofs/{{model}}.rs
+
+# Execute a CMSIS guest with relocated vectors, nested handlers and DMA recovery.
+interrupts:
+    sh probes/interrupts/run.sh
 
 # Execute the STM32CubeH7 GPIO driver with a local Keel checkout.
 hal-gpio:

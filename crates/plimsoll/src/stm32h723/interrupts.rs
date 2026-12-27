@@ -1,0 +1,133 @@
+//! STM32H723 interrupt wiring. RM0468 Rev 3 Tables 7 and 140. PM0253 Rev 6
+//! §§2.4.4–7, 4.3.4 and 4.4. The CPU owns PRIMASK, frame storage and vector fetches.
+
+use super::{Dma1Stream0, Exception, Nvic, RegisterError, SysTick};
+
+const VTOR: u32 = 0xe000_ed08;
+const DMA1_STREAM0_IRQ: u16 = 11;
+
+/// A privileged interrupt subsystem with SysTick, PendSV and DMA1 stream 0.
+/// VTOR starts at the reset alias (zero). The caller maps the vector table
+/// and supplies clock edges and USART3 requests at observable bus boundaries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Interrupts {
+    vtor: u32,
+    nvic: Nvic,
+    systick: SysTick,
+    dma: Dma1Stream0,
+}
+
+impl Interrupts {
+    /// Read one absolute MMIO address. Reading SysTick CTRL consumes COUNTFLAG.
+    ///
+    /// # Errors
+    ///
+    /// Returns the addressed register's diagnostic for unsupported reads.
+    pub fn read(&mut self, addr: u32, dst: &mut [u8]) -> Result<(), RegisterError> {
+        match addr {
+            VTOR if dst.len() == 4 => {
+                dst.copy_from_slice(&self.vtor.to_le_bytes());
+                Ok(())
+            }
+            0xe000_e010..=0xe000_e01f => self.systick.read(addr, dst),
+            0x4002_0000..=0x4002_03ff | 0x4002_0800..=0x4002_0bff => self.dma.read(addr, dst),
+            _ => self.nvic.read(addr, dst),
+        }
+    }
+
+    /// Write one absolute MMIO address. Changes to DMA flags and enables
+    /// immediately change the sampled interrupt line.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported operations and vector tables misaligned for this part.
+    pub fn write(&mut self, addr: u32, src: &[u8]) -> Result<(), RegisterError> {
+        match addr {
+            VTOR => {
+                let value = u32::from_le_bytes(src.try_into().map_err(|_| RegisterError::Access)?);
+                // IRQ 162 requires 179 vector slots, rounded to 256 words (§2.4.4).
+                if value & 0x3ff != 0 {
+                    return Err(RegisterError::Configuration);
+                }
+                self.vtor = value;
+                Ok(())
+            }
+            0xe000_e010..=0xe000_e01f => self.systick.write(addr, src),
+            0x4002_0000..=0x4002_03ff | 0x4002_0800..=0x4002_0bff => {
+                self.dma.write(addr, src)?;
+                self.sample_dma()
+            }
+            _ => self.nvic.write(addr, src),
+        }
+    }
+
+    /// Supply clock edges through the next observation or service boundary.
+    /// Multiple SysTick requests coalesce in the pending bit independently of COUNTFLAG.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to pend the timer exception.
+    pub fn advance(
+        &mut self,
+        processor_cycles: u64,
+        reference_cycles: u64,
+    ) -> Result<(), RegisterError> {
+        if self.systick.advance(processor_cycles, reference_cycles) {
+            self.nvic.pend(Exception::SysTick)?;
+        }
+        Ok(())
+    }
+
+    /// Deliver one RX request. The callback writes a byte into DMA-accessible
+    /// memory and reports bus success. A false return value from this method
+    /// means the stream did not acknowledge the request.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failure to sample the interrupt line. A DMA bus error
+    /// is observable in LISR and on the line when its interrupt is enabled.
+    pub fn usart3_rx(
+        &mut self,
+        byte: u8,
+        write: impl FnOnce(u32, u8) -> bool,
+    ) -> Result<bool, RegisterError> {
+        let consumed = self.dma.usart3_rx(byte, write);
+        self.sample_dma()?;
+        Ok(consumed)
+    }
+
+    fn sample_dma(&mut self) -> Result<(), RegisterError> {
+        self.nvic
+            .set_level(DMA1_STREAM0_IRQ, self.dma.irq_asserted())
+    }
+
+    /// Return the eligible exception and address of its vector word.
+    /// Failed vector fetches and failed stacking must leave this request pending.
+    pub fn select(&self, primask: bool) -> Option<(Exception, u32)> {
+        let source = self.nvic.select(primask)?;
+        Some((source, self.vtor + 4 * u32::from(source.number())))
+    }
+
+    /// Confirm successful CPU entry before executing the first handler instruction.
+    ///
+    /// # Errors
+    ///
+    /// Rejects requests that are no longer eligible.
+    pub fn accept(&mut self, source: Exception, primask: bool) -> Result<(), RegisterError> {
+        self.nvic.accept(source, primask)
+    }
+
+    /// Current handler, or [None] while in Thread mode.
+    pub fn active(&self) -> Option<Exception> {
+        self.nvic.active()
+    }
+
+    /// Confirm a successful exception return before selecting the next handler.
+    ///
+    /// # Errors
+    ///
+    /// Rejects returns from any context other than the current handler.
+    pub fn complete(&mut self, source: Exception) -> Result<(), RegisterError> {
+        self.nvic.complete(source)
+    }
+}

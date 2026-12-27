@@ -1,14 +1,22 @@
 //! STM32H723 peripherals. Each model documents its clock, reset and address inputs.
 
+mod dma;
 mod fdcan;
 mod gpio;
 mod gpiod;
+mod interrupts;
+mod nvic;
+mod systick;
 mod tim2;
 mod usart;
 
+pub use dma::Dma1Stream0;
 pub use fdcan::{CanLevel, FdcanRecovery};
 pub use gpio::{GpioError, GpioOutput};
 pub use gpiod::{GpioDrive, Gpiod};
+pub use interrupts::Interrupts;
+pub use nvic::{Exception, Nvic};
+pub use systick::SysTick;
 pub use tim2::Tim2;
 pub use usart::UsartTx;
 

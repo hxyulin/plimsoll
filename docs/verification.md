@@ -56,6 +56,13 @@ model. The [Rust startup comparison](../probes/flux-gpio-startup/README.md) adds
 integer-to-pointer casts and volatile accesses. It checks the same startup contract as
 the ST probe using a separate Rust implementation.
 
+The [interrupt replay](../probes/interrupts/README.md) exercises a CMSIS guest under Keel.
+The [NVIC](nvic.md), [SysTick](systick.md) and [DMA](dma.md) models have separate register
+tests and bounded proofs. The guest checks their interaction by handling a timer interrupt,
+two higher-priority DMA requests and a deferred PendSV. A second trace injects a failed
+DMA write and requires a complete replacement frame. It starts at a configured receiver
+and uses explicit clock and request inputs. There is no timing or bus bandwidth claim.
+
 The [TIM2, USART and FDCAN checks](../crates/plimsoll/README.md) drive register transactions
 and external events directly. They exclude the board clock tree, transceiver and motor peers.
 A driver replay for each peripheral needs a separate observable contract.

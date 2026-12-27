@@ -4,7 +4,8 @@ Plimsoll is a Rust workspace for testing firmware drivers against independently 
 models. The first target is the STM32H723. The name comes from the load line on a ship.
 
 The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
-TIM2 counting, USART driver-enable timing and FDCAN bus-off recovery. It has no external dependencies.
+TIM2 counting, USART driver-enable timing, FDCAN bus-off recovery, interrupt arbitration,
+SysTick and USART3 receive DMA. It has no external dependencies.
 Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
 comparisons are optional.
 
@@ -28,7 +29,11 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 
 | Command | Scope |
 |---|---|
-| `just test` | Peripheral register tests |
+| `just test` | Peripheral register and interrupt integration tests |
+| `KEEL=/path/to/keel just interrupts` | [CMSIS guest](probes/interrupts/README.md) with relocated vectors, nested handlers and DMA fault recovery |
+| `just prove-nvic` | [NVIC](docs/nvic.md) preemption and return for DMA and SysTick under all priority groupings |
+| `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
+| `just prove-dma` | [DMA1 stream 0](docs/dma.md) two-byte receive block, status, error and interrupt behavior |
 | `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
 | `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
 | `just prove-gpiod` | Clock delay, preload, output type and reset for every GPIOD pin |
@@ -42,8 +47,9 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `just prove-fdcan` | Recovery after any partial idle sequence, one dominant gap and a final idle run |
 | `KEEL=/path/to/keel just rattle-x86` | Compare ADD, ADC and SBB effects against Rattle's scalar operations |
 
-The [ST HAL probe](probes/st-gpio/README.md) uses Arm GNU GCC. The
-[Embassy probe](probes/embassy-gpio/README.md) uses stock Rust. Both need a local
+The [ST HAL probe](probes/st-gpio/README.md) and [interrupt replay](probes/interrupts/README.md)
+use Arm GNU GCC. The interrupt replay requires [Keel with SysTick and PendSV][interrupt-keel].
+The [Embassy probe](probes/embassy-gpio/README.md) uses stock Rust. All three need a local
 [Keel](https://github.com/hxyulin/keel) checkout. The [compiler comparison][compiler] also
 needs a compatible Flux checkout. The [Rattle comparison](probes/rattle-x86/README.md) uses
 Lean and a Keel release binary. The default CI job only needs the host Rust toolchain.
@@ -53,6 +59,7 @@ Embassy output and Flux comparisons also passed with
 [Keel at `a58930cf9`](https://github.com/hxyulin/keel/commit/a58930cf91c02ed5762db50ade8cfb28018b474f).
 
 [compiler]: probes/flux-thumb/README.md
+[interrupt-keel]: https://github.com/hxyulin/keel/commit/0e74c156417248b8b985308ae88ecfbedaf295c3
 [tested]: https://github.com/hxyulin/keel/commit/810ca78e6911ea9c40bd75fcca0e38728866d376
 
 [devices]: crates/plimsoll/README.md
