@@ -301,7 +301,7 @@ impl Set {
 }
 
 /// Deterministic 256-set, four-way cache with 32-byte lines and per-set LRU replacement.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DataCache {
     sets: [Set; SETS],
     stats: CacheStats,

@@ -1012,6 +1012,21 @@ impl FdcanBank {
         self.controllers[bus_index(bus)?].arbitrate(&mut self.ram, peer.as_ref(), false)
     }
 
+    /// Deliver an already-arbitrated wire frame directly to an active controller's RX path
+    /// without competing against its own pending TX buffers.
+    /// Return `Ok(false)` when the controller is in INIT or not synchronized on the bus.
+    pub fn receive_wire(&mut self, bus: u8, frame: &WireFrame) -> Result<bool, RegisterError> {
+        frame.validate()?;
+        let index = bus_index(bus)?;
+        let controller = &self.controllers[index];
+        if !controller.active() {
+            return Ok(false);
+        }
+        let filter = controller.prepare_rx(&self.ram, frame.id, false)?;
+        self.controllers[index].receive(&mut self.ram, frame, filter, None);
+        Ok(true)
+    }
+
     /// Receive an externally completed Classical CAN remote frame with its DLC.
     /// Acceptance follows GFC.RRFS or GFC.RRFE and the corresponding filter list.
     pub fn receive_remote(&mut self, bus: u8, id: CanId, dlc: u8) -> Result<(), RegisterError> {
@@ -1055,6 +1070,17 @@ impl FdcanBank {
     /// adds eight and records a dominant bit error.
     pub fn rx_error(&mut self, bus: u8, severe: bool) -> Result<(), RegisterError> {
         self.controllers[bus_index(bus)?].rx_error(severe)
+    }
+
+    /// Test whether a controller is currently in Bus-Off without consuming PSR.LEC.
+    pub fn bus_off(&self, bus: u8) -> Result<bool, RegisterError> {
+        Ok(self.controllers[bus_index(bus)?].recovery_reg(0x44) & BO != 0)
+    }
+
+    /// Test whether a controller is synchronized and actively participating on the bus
+    /// without consuming PSR.LEC.
+    pub fn active(&self, bus: u8) -> Result<bool, RegisterError> {
+        Ok(self.controllers[bus_index(bus)?].active())
     }
 
     /// Return enabled lines selected through IE, ILS and ILE.

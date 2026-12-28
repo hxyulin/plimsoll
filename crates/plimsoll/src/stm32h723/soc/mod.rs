@@ -118,7 +118,7 @@ fn gate(base: u32) -> Option<(u32, u32)> {
 /// Bus with explicit peripheral events, CPU time, watchdog cycles and DMA grants.
 /// Use the bus methods for gated accesses. Direct model inputs require a subsequent
 /// [Self::refresh_interrupts] before observing the NVIC.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Stm32h723<T = NoTarget> {
     rcc: Rcc,
     hse_hz: u32,

@@ -108,6 +108,7 @@ struct Port {
     remaining: u32,
     release: u32,
     idle: u32,
+    rx_busy: bool,
     fraction: u64,
     completed: VecDeque<u8>,
 }
@@ -202,7 +203,7 @@ impl Port {
     }
 
     fn advance(&mut self, mut samples: u32) {
-        if self.idle != 0 {
+        if self.idle != 0 && !self.rx_busy {
             self.idle = self.idle.saturating_sub(samples);
             if self.idle == 0 {
                 self.flags |= 16;
@@ -421,6 +422,13 @@ impl SerialBank {
         let total = u128::from(hz) * u128::from(us) * 16 + u128::from(p.fraction);
         p.fraction = (total % u128::from(divisor)) as u64;
         p.advance((total / u128::from(divisor)).min(u32::MAX.into()) as u32);
+    }
+
+    /// Record whether an external transmitter is currently shifting a frame onto RX.
+    /// While busy, the receiver's IDLE line detector does not advance (RM0468 §53.5.12).
+    pub fn set_rx_busy(&mut self, base: u32, busy: bool) -> Result<(), RegisterError> {
+        self.ports[index(base)?].rx_busy = busy;
+        Ok(())
     }
 
     /// Remove one completed transmit character, after its stop bits.

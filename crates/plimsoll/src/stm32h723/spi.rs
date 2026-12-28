@@ -150,6 +150,9 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
                     self.phase = 0;
                     self.remaining = 0;
                     self.cr1 = value & !CSTART;
+                } else if self.flags & MODF != 0 {
+                    // RM0468 §55.4.12: SPE cannot be set while MODF remains latched.
+                    self.cr1 = value & !(SPE | CSTART);
                 } else {
                     if self.cfg2 & MASTER == 0 {
                         return Err(Configuration);

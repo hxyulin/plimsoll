@@ -370,6 +370,8 @@ fn repeated_missing_ack_reaches_passive_while_bit_errors_drive_bus_off() {
     assert_eq!(dev.read32(B + 0x40), Ok(15 << 16 | 248));
     assert_eq!(dev.read32(B + 0x44).unwrap() & 0xff, 0x6d);
     dev.tx_bit_error(1).unwrap();
+    assert_eq!(dev.bus_off(1), Ok(true));
+    assert_eq!(dev.active(1), Ok(false));
     assert_eq!(dev.read32(B + 0x40), Ok(1 << 16 | 255));
     assert_eq!(dev.read32(B + 0x44).unwrap() & 0xff, 0xe5);
     assert_eq!(dev.read32(B + 0x50).unwrap() & 0x0380_0000, 1 << 25);
