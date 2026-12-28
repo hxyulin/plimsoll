@@ -101,6 +101,22 @@ prove-wwdg:
 prove-crc:
     just _prove crc
 
+# Prove Cortex-M7 L1 data cache set/way decoding, writeback and line isolation.
+prove-dcache:
+    just _prove dcache
+
+# Prove DMA1/DMA2 double-buffer alternation, active-target protection and FIFO packing.
+prove-dma-general:
+    just _prove dma_general
+
+# Prove CAN 11/29-bit arbitration ordering and Error-Passive missing-ACK TEC ceiling.
+prove-can-extended:
+    just _prove can_extended
+
+# Prove NVIC BASEPRI, FAULTMASK, PRIMASK and PRIGROUP preemption invariants.
+prove-nvic-basepri:
+    just _prove nvic_basepri
+
 _prove model:
     #!/bin/sh
     set -eu

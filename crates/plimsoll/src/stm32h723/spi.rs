@@ -11,6 +11,7 @@ const COMM_TX_ONLY: u32 = 1 << 17;
 const COMM_MASK: u32 = 3 << 17;
 const MASTER: u32 = 1 << 22;
 const SSM: u32 = 1 << 26;
+const SSIOP: u32 = 1 << 28;
 const EOT: u32 = 8;
 const TXTF: u32 = 16;
 const OVR: u32 = 64;
@@ -58,13 +59,24 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
         }
     }
 
-    /// Drive the external NSS input pin. Asserting NSS low while enabled in hardware-NSS master
-    /// mode (`SSM == 0 && MASTER == 1`) triggers a mode fault (`MODF`, RM0468 §55.4.12).
+    /// Drive the physical level of the external NSS input pin.
+    /// An asserted hardware NSS triggers a mode fault while the master is enabled.
     pub fn set_nss_low(&mut self, low: bool) {
         self.nss_low = low;
-        if low && self.cr1 & SPE != 0 && self.cfg2 & SSM == 0 && self.cfg2 & MASTER != 0 {
+        if self.cr1 & SPE != 0 && self.cfg2 & (SSM | MASTER) == MASTER && self.nss_active(self.cr1)
+        {
             self.trigger_modf();
         }
+    }
+
+    // RM0468 Rev 3 §§55.4, 55.11.1 and 55.11.4. SSM selects the level fed to SSIOP.
+    fn nss_active(&self, cr1: u32) -> bool {
+        let high = if self.cfg2 & SSM != 0 {
+            cr1 & SSI != 0
+        } else {
+            !self.nss_low
+        };
+        high == (self.cfg2 & SSIOP != 0)
     }
 
     fn trigger_modf(&mut self) {
@@ -126,7 +138,7 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
     pub fn write32(&mut self, offset: u32, value: u32) -> Result<(), RegisterError> {
         match offset {
             0 => {
-                if value & !(SPE | CSTART | 0x1000) != 0 {
+                if value & !(SPE | CSTART | SSI) != 0 {
                     return Err(Configuration);
                 }
                 if value & SPE == 0 {
@@ -142,11 +154,8 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
                     if self.cfg2 & MASTER == 0 {
                         return Err(Configuration);
                     }
-                    // RM0468 §55.4.12: internal NSS low (SSM=1, SSI=0) or hardware NSS low
-                    // (SSM=0, nss_low=true) while enabling master mode triggers MODF.
-                    if (self.cfg2 & SSM != 0 && value & SSI == 0)
-                        || (self.cfg2 & SSM == 0 && self.nss_low)
-                    {
+                    if self.nss_active(value) {
+                        self.cr1 = value;
                         self.trigger_modf();
                         return Ok(());
                     }

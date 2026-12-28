@@ -5,6 +5,10 @@ use RegisterError::{Access, Configuration, State};
 use std::collections::VecDeque;
 
 const ENDPOINTS: usize = 9;
+// RM0468 Rev 3 §§62.2 and 62.11.1 describe eight non-control IN endpoints and dedicated
+// transmit FIFOs. The full DWC2 GHWCFG4 word is from the STM32H730 OTG_HS core capture:
+// https://github.com/hathach/tinyusb/issues/1655
+const GHWCFG4: u32 = 0xe3f0_0030;
 const RXFLVL: u32 = 1 << 4;
 const USBSUSP: u32 = 1 << 11;
 const WKUPINT: u32 = 1 << 31;
@@ -22,6 +26,7 @@ const SNAK: u32 = 1 << 27;
 const DISABLE: u32 = 1 << 30;
 const ENABLE: u32 = 1 << 31;
 const XFRC: u32 = 1;
+const EPDISD: u32 = 1 << 1;
 const STUP: u32 = 1 << 3;
 const INEPNE: u32 = 1 << 6;
 const TXFE: u32 = 1 << 7;
@@ -34,10 +39,17 @@ struct Endpoint {
     ctl: u32,
     int: u32,
     size: u32,
+    disable_pending: bool,
 }
 
 impl Endpoint {
-    fn control(&mut self, n: usize, input: bool, value: u32) -> Result<(), RegisterError> {
+    fn control(
+        &mut self,
+        n: usize,
+        input: bool,
+        value: u32,
+        manual_epdis: bool,
+    ) -> Result<(), RegisterError> {
         let writable = if n == 0 {
             ACTIVE | STALL | 3
         } else {
@@ -98,8 +110,12 @@ impl Endpoint {
             }
         }
         if value & DISABLE != 0 {
-            ctl &= !ENABLE;
-            int |= 2;
+            if manual_epdis || self.disable_pending {
+                self.disable_pending = true;
+            } else {
+                ctl &= !ENABLE;
+                int |= EPDISD;
+            }
         } else if ctl & ENABLE != 0 {
             if ctl & ACTIVE == 0 {
                 return Err(State);
@@ -181,6 +197,7 @@ pub struct UsbOtgHs {
     payload_words: u32,
     frame_us: Option<u32>,
     send_sof: bool,
+    manual_epdis: bool,
 }
 
 impl Default for UsbOtgHs {
@@ -212,11 +229,32 @@ impl Default for UsbOtgHs {
             payload_words: 0,
             frame_us: None,
             send_sof: true,
+            manual_epdis: false,
         }
     }
 }
 
 impl UsbOtgHs {
+    /// Delay completion of future IN endpoint disable commands (RM0468 Rev 3 §§62.14.54–55).
+    pub fn set_manual_epdis(&mut self, manual: bool) {
+        self.manual_epdis = manual;
+    }
+
+    /// Complete a pending IN endpoint disable and latch DIEPINT.EPDISD.
+    ///
+    /// # Errors
+    /// Rejects absent endpoints and endpoints without a pending disable.
+    pub fn complete_epdis(&mut self, ep: u8) -> Result<(), RegisterError> {
+        let ep = self.input.get_mut(usize::from(ep)).ok_or(Access)?;
+        if !ep.disable_pending {
+            return Err(State);
+        }
+        ep.disable_pending = false;
+        ep.ctl &= !ENABLE;
+        ep.int |= EPDISD;
+        Ok(())
+    }
+
     /// Read DCFG.DAD, in the range 0 through 127.
     pub fn device_address(&self) -> u8 {
         ((self.dcfg >> 4) & 127) as u8
@@ -410,6 +448,7 @@ impl UsbOtgHs {
             0x28 => self.tx_size[0],
             0x38 => self.gccfg, // GGPIO on the OTG core
             0x3c => self.cid,
+            0x50 => GHWCFG4,
             0x104..=0x120 if offset.is_multiple_of(4) => {
                 self.tx_size[((offset - 0x100) / 4) as usize]
             }
@@ -474,6 +513,7 @@ impl UsbOtgHs {
                 pcgcctl: 0x200b_8000 | (self.pcgcctl & 3),
                 dcfg: 0x0220_0000 | (self.dcfg & 3),
                 dctl: self.dctl & 2,
+                manual_epdis: self.manual_epdis,
                 ..Self::default()
             };
         }
@@ -566,7 +606,7 @@ impl UsbOtgHs {
                         {
                             return Err(Configuration);
                         }
-                        self.input[n].control(n, true, value)?;
+                        self.input[n].control(n, true, value, self.manual_epdis)?;
                         if n == 0 {
                             self.output[0].ctl = (self.output[0].ctl & !3) | (value & 3);
                         }
@@ -581,10 +621,13 @@ impl UsbOtgHs {
                 let n = endpoint(0xb00);
                 match offset & 31 {
                     0 if n == 0 && value & DISABLE != 0 => return Err(Configuration),
-                    0 if n == 0 => {
-                        self.output[0].control(0, false, (value & !3) | (self.input[0].ctl & 3))?
-                    }
-                    0 => self.output[n].control(n, false, value)?,
+                    0 if n == 0 => self.output[0].control(
+                        0,
+                        false,
+                        (value & !3) | (self.input[0].ctl & 3),
+                        false,
+                    )?,
+                    0 => self.output[n].control(n, false, value, false)?,
                     8 if value & !0xf3ff == 0 => self.output[n].int &= !value,
                     8 => return Err(Configuration),
                     16 => self.output[n].program_size(n, false, value)?,
@@ -646,6 +689,7 @@ impl UsbOtgHs {
             ep.ctl &= !STALL;
             self.input[0].ctl = (self.input[0].ctl & !(STALL | ENABLE)) | NAK;
             self.input[0].size = 0;
+            self.input[0].disable_pending = false;
             self.tx[0].clear();
             (6, Some(4u32), 0)
         } else {
@@ -696,6 +740,7 @@ impl UsbOtgHs {
         let mps = input.max_packet(ep);
         let len = rem_bytes.min(mps);
         if !input.ready()
+            || input.disable_pending
             || input.ctl & ENABLE == 0
             || rem_pkts == 0
             || self.tx[fifo].len() < len.next_multiple_of(4)

@@ -5,7 +5,7 @@
   <a href="Cargo.toml"><img alt="Rust 1.100.1 or newer" src="https://img.shields.io/badge/rustc-1.100.1%2B-dea584?logo=rust"></a>
   <a href="crates/plimsoll/Cargo.toml"><img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-0-brightgreen"></a>
   <a href="Cargo.toml"><img alt="Forbid unsafe code" src="https://img.shields.io/badge/unsafe-forbidden-brightgreen"></a>
-  <a href="proofs"><img alt="21 Kani proof suites" src="https://img.shields.io/badge/Kani_proofs-21_suites-blue"></a>
+  <a href="proofs"><img alt="25 Kani proof suites" src="https://img.shields.io/badge/Kani_proofs-25_suites-blue"></a>
 </p>
 <p align="center">
   <a href="crates/plimsoll/README.md">Device Library</a> ·
@@ -53,8 +53,8 @@ Rev 5, ES0491 Rev 9 and PM0253 Rev 6).
 
 | Area | Models and scope |
 | --- | --- |
-| Unified SoC | [`Stm32h723`](docs/soc.md): GPIO A–H, DMA1/2 + DMAMUX1, 8 UARTs, FDCAN1–3 shared message RAM, RCC/PWR, SYSCFG/EXTI, MPU/SCB/FLASH/RNG/CRS/DBGMCU/OCTOSPIM |
-| Core and interrupts | [`Nvic`](docs/nvic.md), [`SysTick`](docs/systick.md), [`Interrupts`](crates/plimsoll/README.md#stm32h723-interrupt-delivery), [`Mpu`](docs/soc.md#startup-and-core-registers) subregion priority, `DCISW` tracking and DMA/D-cache coherency contracts |
+| Unified SoC | [`Stm32h723`](docs/soc.md): GPIO A–H, DMA1/2 + DMAMUX1 (8/16/32-bit, FIFO, DBM, M2M), 8 UARTs, FDCAN1–3 shared message RAM + [`CanBus`](docs/soc.md#can), RCC/PWR, SYSCFG/EXTI, CRC, MPU/SCB/FLASH/RNG/CRS/DBGMCU/OCTOSPIM |
+| Core, cache and interrupts | [`Nvic`](docs/nvic.md) (`PRIMASK`/`FAULTMASK`/`BASEPRI`, `SHPR1–3`, tail-chaining), [`SysTick`](docs/systick.md), [`Interrupts`](crates/plimsoll/README.md#stm32h723-interrupt-delivery), [`Mpu`](docs/soc.md#startup-and-core-registers) and [`DataCache`](docs/dcache.md) (32 KiB 4-way L1 D-cache with all six maintenance ops) |
 | Clocks, power and GPIO | [`Rcc`](docs/system-peripherals.md#rcc-and-pwr) PLL bounds, RM0468 Table 16 flash wait states and manual readiness; [`Exti`](docs/system-peripherals.md#exti-and-syscfg); [`GpioOutput` and `Gpiod`](crates/plimsoll/README.md#stm32h723-gpio-output); [`RtcBackup`](docs/system-peripherals.md#rtc-backup) |
 | Serial buses | [`Spi`](docs/serial-buses.md#spi) (simplex TX-only, `MODF`), [`I2c`](docs/serial-buses.md#i2c-v2) (`BERR`/`ARLO`, clock stretching, IRQ 31/32 split), [`OctoSpi`](docs/serial-buses.md#octospi), [`UsartTx`](crates/plimsoll/README.md#stm32h723-usart-driver-enable) (RS-485 DE timing), [`USART3`/`UART5`](docs/usart-rx.md) FIFOs with [`Dma1`](docs/dma.md) |
 | CAN and USB | [`Fdcan1`](docs/fdcan.md) and [`FdcanRecovery`](crates/plimsoll/README.md#stm32h723-fdcan-recovery) (classic/FD frames, TX ACK errors, BRS timestamps, bus-off); [`UsbOtgHs`](docs/usb.md) (FS device transfers, active-IN `TXFFLSH` protection) |
@@ -85,11 +85,11 @@ repository hooks run with `prek run --all-files`.
 | --- | --- |
 | `just test` | All peripheral register, SoC and interrupt integration tests |
 | `cargo test --locked --test gpio` | GPIO byte lanes, conflict priority and rejected accesses |
-| `just svd-audit` | [SVD and metapac audit](probes/svd-audit/README.md) of 52 peripheral bases, 728 register offsets, 576 RCC bits, NVIC vectors and DMAMUX routes |
+| `just svd-audit` | [SVD and metapac audit](probes/svd-audit/README.md) of 52 peripheral bases, 765 register offsets, 576 RCC bits, NVIC vectors and DMAMUX routes |
 
 ### Formal proofs (Kani)
 
-Twenty-one standalone proof files (41 harnesses) check peripheral invariants over symbolic
+Twenty-five standalone proof files (50 harnesses) check peripheral invariants over symbolic
 domains without building a guest image.
 
 | Command | Property checked |
@@ -115,6 +115,10 @@ domains without building a guest image.
 | `just prove-usb-flush` | [USB OTG_HS](docs/usb.md) active-IN `TXFFLSH` protection and multi-packet bounds |
 | `just prove-wwdg` | [WWDG1](docs/extra-peripherals.md#wwdg1) exact timeout and early-refresh window reset boundaries |
 | `just prove-crc` | [CRC](docs/extra-peripherals.md#crc) bitwise agreement across polynomial widths and reversal modes |
+| `just prove-dcache` | [L1 D-cache](docs/dcache.md) set/way decoding, dirty writeback before refill and maintenance isolation |
+| `just prove-dma-general` | [DMA1/DMA2](docs/soc.md#dma) double-buffer alternation, active-target protection and FIFO byte conservation |
+| `just prove-can-extended` | [FDCAN](docs/soc.md#can) 11/29-bit arbitration total order and Error-Passive missing-ACK TEC ceiling |
+| `just prove-nvic-basepri` | [NVIC](docs/nvic.md) `BASEPRI`/`FAULTMASK`/`PRIMASK` and `PRIGROUP` preemption invariants |
 
 ### Driver, compiler and hardware probes
 
@@ -174,6 +178,7 @@ The Embassy probes reproduce each behavior below with unmodified `embassy-stm32 
 | [Device library](crates/plimsoll/README.md) | Register maps, GPIO/GPIOD startup, TIM2, USART DE and FDCAN recovery |
 | [Verification plan](docs/verification.md) | How to add a device, compare drivers and bound what a passing check proves |
 | [SoC bus](docs/soc.md) | Unified `Stm32h723` memory map, pads, DMA, CAN banks, MPU and D-cache contracts |
+| [L1 data cache](docs/dcache.md) | 32 KiB 4-way Cortex-M7 D-cache simulation, MPU policies, DMA bypass and maintenance ops |
 | [System peripherals](docs/system-peripherals.md) | RCC/PWR clock and flash-latency rules, EXTI/SYSCFG, ADC1 and RTC backup |
 | [Serial buses](docs/serial-buses.md) | SPI1–3, I2C v2 and OCTOSPI register contracts and fault injection |
 | [USART3 and UART5](docs/usart-rx.md) | Full-duplex FIFOs, overrun, idle detection and DMA interaction |

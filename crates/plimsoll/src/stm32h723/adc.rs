@@ -5,6 +5,7 @@ use super::RegisterError;
 const ADEN: u32 = 1;
 const ADDIS: u32 = 2;
 const ADSTART: u32 = 4;
+const ADCALLIN: u32 = 1 << 16;
 const ADVREGEN: u32 = 1 << 28;
 const DEEPPWD: u32 = 1 << 29;
 const ADCAL: u32 = 1 << 31;
@@ -72,6 +73,7 @@ impl Adc1 {
             4 => self.ier,
             8 => self.cr,
             0x0c => self.cfgr,
+            0x10 | 0xc0 => 0,
             0x14 => self.smpr[0],
             0x18 => self.smpr[1],
             0x1c => self.pcsel,
@@ -92,8 +94,10 @@ impl Adc1 {
         let mask = match offset {
             0 => LDORDY | 15,
             4 => 15,
-            8 => ADEN | ADDIS | ADSTART | 0x300 | ADVREGEN | DEEPPWD | ADCAL,
+            8 => ADEN | ADDIS | ADSTART | 0x300 | ADCALLIN | ADVREGEN | DEEPPWD | ADCAL,
             0x0c => 0x8000_001c,
+            // RM0468 Rev 3 §§28.6.5, 28.6.25. Only unshifted, single-ended data.
+            0x10 | 0xc0 => 0,
             0x14 | 0x18 => 0x3fff_ffff,
             0x1c => 0xfffff,
             0x30 => 0x1f7d_f7c3,
@@ -115,6 +119,9 @@ impl Adc1 {
                 }
                 self.ccr = value;
             }
+            0x10 if self.cr & ADSTART == 0 => {}
+            0xc0 if self.cr & ADEN == 0 => {}
+            0x10 | 0xc0 => return Err(RegisterError::State),
             _ if self.cr & (ADSTART | ADEN) != ADEN => return Err(RegisterError::State),
             4 => self.ier = value,
             0x0c if value & 0x1c == 16 => return Err(RegisterError::Configuration),
@@ -134,7 +141,9 @@ impl Adc1 {
     }
 
     fn control(&mut self, value: u32) -> Result<(), RegisterError> {
-        let mut config = value & (DEEPPWD | ADVREGEN | 0x300);
+        // ADCALLIN selects the calibration kind. The calibrated sample inputs already
+        // represent ideal ADC results, and ADCAL clears synchronously.
+        let mut config = value & (DEEPPWD | ADVREGEN | ADCALLIN | 0x300);
         if value & DEEPPWD != 0 {
             config &= !ADVREGEN;
         }

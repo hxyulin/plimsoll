@@ -336,9 +336,18 @@ fn core_faults_cache_operations_and_startup_settings_have_independent_effects() 
     assert_eq!(s.read32(0xe000_ed80), Ok(0xf01f_e019));
     s.write32(0xe000_ed84, 1).unwrap();
     assert_eq!(s.read32(0xe000_ed80), Ok(0xf03f_e009));
-    for op in [0xe000_ef50, 0xe000_ef60, 0xe000_ef68, 0xe000_ef5c] {
-        s.write32(op, 0).unwrap();
-        assert_eq!(s.scb.last_maintenance(), Some((op, 0)));
+    for op in [
+        0xe000_ef50,
+        0xe000_ef5c,
+        0xe000_ef60,
+        0xe000_ef68,
+        0xe000_ef6c,
+        0xe000_ef70,
+        0xe000_ef74,
+    ] {
+        assert_eq!(s.read32(op), Ok(0));
+        s.write32(op, 0x4000_0020).unwrap();
+        assert_eq!(s.scb.last_maintenance(), Some((op, 0x4000_0020)));
     }
     s.scb.memory_fault(0x2000_0000);
     s.scb.bus_fault(0x4800_0000);
@@ -453,9 +462,12 @@ fn dma_coherency_checks_tcm_d2_clock_dcache_invalidation_and_mpu_regions() {
     let mut clean = SystemBlock::default();
     for way in 0..4u32 {
         for set in 0..256u32 {
-            clean
-                .write32(0xe000_ef60, (way << 30) | (set << 5))
-                .unwrap();
+            let op = if way % 2 == 0 {
+                0xe000_ef60
+            } else {
+                0xe000_ef74
+            };
+            clean.write32(op, (way << 30) | (set << 5)).unwrap();
         }
     }
     assert!(clean.scb.dcache_fully_invalidated());
@@ -475,4 +487,36 @@ fn dma_coherency_checks_tcm_d2_clock_dcache_invalidation_and_mpu_regions() {
         clean.check_dma_coherency(0x2400_0000, 64, true),
         Err(CacheHazard::CacheableDmaRegion)
     );
+}
+
+#[test]
+fn rng_health_configuration_uses_a_one_access_key_while_conditioning_is_in_reset() {
+    let mut s = SystemBlock::default();
+    let (cr, sr, dr, htcr) = (0x4802_1800, 0x4802_1804, 0x4802_1808, 0x4802_1810);
+    let key = 0x1759_0abc;
+    assert_eq!(s.read32(htcr), Err(RegisterError::State));
+    s.write32(htcr, key).unwrap();
+    assert_eq!(s.read32(htcr), Ok(0x5a4e));
+    assert_eq!(s.read32(htcr), Err(RegisterError::State));
+
+    s.write32(htcr, key).unwrap();
+    assert_eq!(s.write32(htcr, 0xaa74), Err(RegisterError::State));
+    s.write32(cr, (1 << 30) | 12).unwrap();
+    assert_eq!(s.read32(cr), Ok(0x4080_000c));
+    assert_eq!(s.read32(sr), Ok(0));
+    assert_eq!(s.read32(dr), Err(RegisterError::State));
+    assert!(!s.rng.interrupt_pending());
+    assert_eq!(s.write32(htcr, 0xaa74), Err(RegisterError::State));
+    s.write32(htcr, key).unwrap();
+    s.read32(cr).unwrap(); // An intervening RNG access consumes the key.
+    assert_eq!(s.write32(htcr, 0xaa74), Err(RegisterError::State));
+    s.write32(htcr, key).unwrap();
+    s.write32(htcr, 0xaa74).unwrap();
+    assert_eq!(s.write32(htcr, 0x1234), Err(RegisterError::State));
+
+    s.write32(cr, 12).unwrap();
+    assert_eq!(s.read32(sr), Ok(1));
+    assert!(s.rng.interrupt_pending());
+    s.write32(htcr, key).unwrap();
+    assert_eq!(s.read32(htcr), Ok(0xaa74));
 }

@@ -37,6 +37,7 @@ pub struct Tim2 {
     active: Base,
     preload: Base,
     compare: [u32; 4],
+    arr_matches: u32,
 }
 
 impl Tim2 {
@@ -58,12 +59,29 @@ impl Tim2 {
         })
     }
 
-    /// Write an aligned 32-bit register. Set compare values with the timer stopped at zero.
+    /// Read the 16-bit prescaler preload at offset 0x28 (RM0468 Rev 3 §44.4.13).
+    pub fn read16(&self, offset: u32) -> Result<u16, RegisterError> {
+        if offset != 0x28 {
+            return Err(RegisterError::Access);
+        }
+        Ok(self.preload.psc)
+    }
+
+    /// Write the 16-bit prescaler preload at offset 0x28. It takes effect on update.
+    pub fn write16(&mut self, offset: u32, value: u16) -> Result<(), RegisterError> {
+        if offset != 0x28 {
+            return Err(RegisterError::Access);
+        }
+        self.preload.psc = value;
+        Ok(())
+    }
+
+    /// Write an aligned 32-bit register. Compare values take effect on the next counter edge.
     ///
     /// # Errors
     ///
-    /// Rejects unsupported registers, configuration or live compare changes without
-    /// modifying the timer. Keep CNT within the active period when writing CNT or ARR.
+    /// Rejects unsupported registers and configuration without modifying the timer.
+    /// Keep CNT within the active period when writing CNT or ARR.
     pub fn write32(&mut self, offset: u32, value: u32) -> Result<(), RegisterError> {
         match offset {
             0 => {
@@ -83,6 +101,7 @@ impl Tim2 {
                 if value & 1 != 0 {
                     self.count = 0;
                     self.phase = 0;
+                    self.arr_matches = 0;
                     if self.control & UDIS == 0 {
                         self.active = self.preload;
                         if self.control & URS == 0 {
@@ -92,7 +111,10 @@ impl Tim2 {
                 }
             }
             0x24 if value > self.active.arr => return Err(RegisterError::State),
-            0x24 => self.count = value,
+            0x24 => {
+                self.count = value;
+                self.arr_matches = 0;
+            }
             0x28 => {
                 self.preload.psc = u16::try_from(value).map_err(|_| RegisterError::Configuration)?
             }
@@ -101,16 +123,14 @@ impl Tim2 {
                     if value < self.count {
                         return Err(RegisterError::State);
                     }
+                    if self.active.arr != value {
+                        self.arr_matches = 0;
+                    }
                     self.active.arr = value;
                 }
                 self.preload.arr = value;
             }
             0x34 | 0x38 | 0x3c | 0x40 => {
-                // ES0491 Rev 9 §2.14.2. Exclude a CCR change from ARR to 0 across
-                // consecutive matches. The model only supports static compare settings.
-                if self.control & CEN != 0 || self.count != 0 {
-                    return Err(RegisterError::State);
-                }
                 self.compare[((offset - 0x34) / 4) as usize] = value;
             }
             _ => return Err(RegisterError::Access),
@@ -139,13 +159,16 @@ impl Tim2 {
 
         self.compare_until(self.active.arr);
         for (index, &target) in self.compare.iter().enumerate() {
-            // CCR > ARR raises CCxIF on overflow, as does a match at zero.
-            if target == 0 || target > self.active.arr {
+            // ES0491 Rev 9 §2.14.2: if CCR changes from ARR to zero after an ARR
+            // match, the next edge wraps CNT to zero but misses that compare event.
+            let matched_zero = target == 0 && self.arr_matches & (2 << index) == 0;
+            if matched_zero || target > self.active.arr {
                 self.status |= 2 << index;
             }
         }
         self.count = 0;
         self.phase = 0;
+        self.arr_matches = 0;
         if self.control & UDIS == 0 {
             self.status |= 1;
             self.active = self.preload;
@@ -168,9 +191,17 @@ impl Tim2 {
     }
 
     fn compare_until(&mut self, end: u32) {
+        if end == self.count {
+            return;
+        }
+        self.arr_matches = 0;
         for (index, &target) in self.compare.iter().enumerate() {
             if self.count < target && target <= end {
-                self.status |= 2 << index;
+                let flag = 2 << index;
+                self.status |= flag;
+                if target == end && end == self.active.arr {
+                    self.arr_matches |= flag;
+                }
             }
         }
         self.count = end;

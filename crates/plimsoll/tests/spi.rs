@@ -163,3 +163,27 @@ fn simplex_tx_only_sends_without_rx_overrun_and_modf_disables_master() {
     assert_eq!(spi.read32(12).unwrap() & (1 << 22), 0);
     assert_ne!(spi.read32(0x14).unwrap() & (1 << 9), 0);
 }
+
+#[test]
+fn software_nss_can_fault_on_either_level() {
+    for active_high in [0, 1] {
+        let master = (1 << 26) | (1 << 22) | (active_high << 28);
+        let inactive = (1 - active_high) << 12;
+        let active = active_high << 12;
+
+        for start_inactive in [false, true] {
+            let mut spi = Spi::new(|b| b);
+            spi.set_nss_low(active_high == 0); // Software NSS ignores the physical input.
+            spi.write32(0x0c, master).unwrap();
+            if start_inactive {
+                spi.write32(0, 0x201 | inactive).unwrap();
+                assert_eq!(spi.read32(0), Ok(0x201 | inactive));
+                assert_eq!(spi.read32(0x14).unwrap() & 0x200, 0);
+            }
+            spi.write32(0, 0x201 | active).unwrap();
+            assert_eq!(spi.read32(0).unwrap() & 0x201, 0);
+            assert_eq!(spi.read32(0x0c).unwrap() & (1 << 22), 0);
+            assert_eq!(spi.read32(0x14).unwrap() & 0x200, 0x200);
+        }
+    }
+}

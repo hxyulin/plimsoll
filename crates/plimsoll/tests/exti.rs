@@ -1,6 +1,6 @@
 //! RM0468 Rev 3 §§12.4.2–5, 20.5–6 and Tables 140 and 144.
 
-use plimsoll::stm32h723::Exti;
+use plimsoll::stm32h723::{Exti, RegisterError};
 
 #[test]
 fn masked_edges_are_lost_but_masking_does_not_acknowledge_a_pending_request() {
@@ -83,4 +83,25 @@ fn bad_ports_pins_routes_and_widths_leave_the_entire_controller_unchanged() {
         assert!(x.set_pin_level(port, pin, true).is_err());
         assert_eq!(x, saved);
     }
+}
+
+#[test]
+fn compensation_readiness_follows_csi_and_software_enable() {
+    let mut x = Exti::default();
+    assert_eq!(x.read32(0x748), Ok(0));
+    assert_eq!(x.write32(0x748, 1), Err(RegisterError::Access));
+    assert_eq!(x.read32(0x420), Ok(0));
+
+    x.write32(0x420, 0x1_0103).unwrap();
+    assert_eq!(x.read32(0x420), Ok(0x1_0003));
+    x.set_csi_running(true);
+    assert_eq!(x.read32(0x420), Ok(0x1_0103));
+    assert_eq!(x.write32(0x420, 4), Err(RegisterError::Configuration));
+    x.set_csi_running(false);
+    assert_eq!(x.read32(0x420), Ok(0x1_0003));
+    x.set_csi_running(true);
+    x.reset_syscfg();
+    assert_eq!(x.read32(0x420), Ok(0));
+    x.write32(0x420, 1).unwrap();
+    assert_eq!(x.read32(0x420), Ok(0x101));
 }

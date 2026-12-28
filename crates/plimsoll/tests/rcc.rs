@@ -20,6 +20,9 @@ fn startup_uses_hsi_and_exposes_reset_values_through_both_aliases() {
         (0x50, 0),
         (0x54, 0),
         (0x58, 0),
+        (0x70, 0),
+        (0x100, 0x0603_8023),
+        (0x160, 0x0603_8023),
         (0xd0, 0xfa0000),
         (0x130, 0xfa0000),
         (0x400, 0xf000_c000),
@@ -300,4 +303,43 @@ fn manual_ready_withholds_ready_flags_until_explicit_completion() {
     assert_ne!(r.read32(0).unwrap() & (1 << 17), 0);
     r.write32(0x10, 2).unwrap();
     assert_eq!(r.sysclk_hz(), 25_000_000);
+}
+
+#[test]
+fn backup_domain_writes_require_dbp_and_bdrst_releases_the_rtc_clock_selection() {
+    let mut r = Rcc::new(0);
+    assert_eq!(r.write32(0x70, 0x8101), Err(RegisterError::State));
+    assert_eq!(r.bdcr(), 0);
+
+    r.write16(0x400, 0xc100).unwrap();
+    r.set_manual_ready(true);
+    r.write32(0x70, 0x811d).unwrap(); // RTCEN, RTCSEL=LSE, LSEDRV=3, bypass and enabled.
+    assert_eq!(r.read16(0x70), Ok(0x811d));
+    assert_eq!(r.write32(0x70, 0x813d), Err(RegisterError::State));
+    r.complete_ready();
+    assert_eq!(r.bdcr(), 0x811f);
+    r.write32(0x70, 0x813f).unwrap();
+    assert_eq!(r.write32(0x70, 0x823f), Err(RegisterError::State));
+    assert_eq!(r.write32(0x70, 0x813b), Err(RegisterError::State));
+
+    r.warm_reset(ResetCause::Software);
+    assert_eq!(r.bdcr(), 0x813f);
+    assert_eq!(r.write16(0x72, 1), Err(RegisterError::State));
+    r.write16(0x400, 0xc100).unwrap();
+    r.write16(0x72, 1).unwrap();
+    assert_eq!(r.read32(0x70), Ok(0x10000));
+    r.write16(0x72, 0).unwrap();
+    r.write32(0x70, 0x8200).unwrap();
+    assert_eq!(r.bdcr(), 0x8200);
+}
+
+#[test]
+fn cpu1_and_global_ahb1_sleep_gates_share_one_register() {
+    let mut r = Rcc::new(0);
+    r.write32(0x100, 0x0200_0021).unwrap();
+    assert_eq!(r.read32(0x160), Ok(0x0200_0021));
+    r.write32(0x160, 0).unwrap();
+    assert_eq!(r.read32(0x100), Ok(0));
+    assert_eq!(r.write32(0x160, 4), Err(RegisterError::Configuration));
+    assert_eq!(r.read32(0x160), Ok(0));
 }

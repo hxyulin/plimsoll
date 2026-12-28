@@ -1,13 +1,20 @@
 //! Shared M_CAN RAM, FIFO/queue operation and CCU. RM0468 Rev 3 §§61.4–7.
 //! Recovery uses the single-controller nominal-bit model.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 use super::{CanFrame, CanLevel, FdcanRecovery, RegisterError};
 use RegisterError::{Access, Configuration, State};
+use core::cmp::Ordering;
+use core::ops::Range;
+use std::collections::BTreeSet;
 
 const BASES: [u32; 3] = [0x4000_a000, 0x4000_a400, 0x4000_d400];
 pub(super) const IRQS: [[u16; 2]; 3] = [[19, 21], [20, 22], [159, 160]];
 const QUEUE: u32 = 1 << 30;
 const RAM: u32 = 0x4000_ac00;
 const RAM_SIZE: usize = 0x2800;
+const RAM_END: u32 = RAM + RAM_SIZE as u32 - 1;
 // Word indices within one M_CAN register block.
 const DBTP: usize = 0x0c / 4;
 const TEST: usize = 0x10 / 4;
@@ -25,6 +32,10 @@ const ILE: usize = 0x5c / 4;
 const GFC: usize = 0x80 / 4;
 const SIDFC: usize = 0x84 / 4;
 const XIDFC: usize = 0x88 / 4;
+const XIDAM: usize = 0x8c / 4;
+const HPMS: usize = 0x94 / 4;
+const NDAT1: usize = 0x98 / 4;
+const NDAT2: usize = 0x9c / 4;
 const RXF0C: usize = 0xa0 / 4;
 const RXF0S: usize = 0xa4 / 4;
 const RXF0A: usize = 0xa8 / 4;
@@ -42,13 +53,124 @@ const TXBTO: usize = 0xd8 / 4;
 const TXBTIE: usize = 0xe0 / 4;
 const TXEFC: usize = 0xf0 / 4;
 
+const HPM: u32 = 1 << 8;
 const TC: u32 = 1 << 9;
+const TFE: u32 = 1 << 11;
+const DRX: u32 = 1 << 19;
 const ELO: u32 = 1 << 22;
+const PEA: u32 = 1 << 27;
+const EP: u32 = 1 << 5;
+const EW: u32 = 1 << 6;
+const BO: u32 = 1 << 7;
+const ERROR_STATUS: u32 = EP | EW | BO;
+const MON: u32 = 1 << 5;
 const FDOE: u32 = 1 << 8;
 const BRSE: u32 = 1 << 9;
+const STD_ID_MASK: u32 = 0x7ff;
+const EXT_ID_MASK: u32 = 0x1fff_ffff;
+const RTR: u32 = 1 << 29;
+const XTD: u32 = 1 << 30;
 const FDF: u32 = 1 << 21;
 const BRS: u32 = 1 << 20;
 const LENGTHS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+
+/// An identifier in CAN wire arbitration order (ISO 11898-1:2015 §§10.9.7–8).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum CanId {
+    /// An 11-bit identifier.
+    Standard(u16),
+    /// A 29-bit identifier.
+    Extended(u32),
+}
+
+impl CanId {
+    fn arbitration_key(self) -> (u32, bool, u32) {
+        match self {
+            Self::Standard(id) => (u32::from(id), false, 0),
+            Self::Extended(id) => (id >> 18, true, id & 0x3_ffff),
+        }
+    }
+
+    fn valid(self) -> bool {
+        match self {
+            Self::Standard(id) => u32::from(id) <= STD_ID_MASK,
+            Self::Extended(id) => id <= EXT_ID_MASK,
+        }
+    }
+
+    fn ram_word(self) -> u32 {
+        match self {
+            Self::Standard(id) => u32::from(id) << 18,
+            Self::Extended(id) => XTD | id,
+        }
+    }
+}
+
+impl Ord for CanId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.arbitration_key().cmp(&other.arbitration_key())
+    }
+}
+
+impl PartialOrd for CanId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A complete CAN data frame at an atomic arbitration boundary.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct WireFrame {
+    /// The standard or extended arbitration identifier.
+    pub id: CanId,
+    /// The payload, with a length representable by the frame format's DLC.
+    pub data: Vec<u8>,
+    /// Whether the frame uses CAN FD format.
+    pub fdf: bool,
+    /// Whether the frame switches bit rates for the data phase.
+    pub brs: bool,
+}
+
+impl WireFrame {
+    fn validate(&self) -> Result<(), RegisterError> {
+        if self.id.valid()
+            && LENGTHS.contains(&self.data.len())
+            && (self.fdf || (!self.brs && self.data.len() <= 8))
+        {
+            Ok(())
+        } else {
+            Err(Configuration)
+        }
+    }
+}
+
+impl From<CanFrame> for WireFrame {
+    fn from(frame: CanFrame) -> Self {
+        Self {
+            id: CanId::Standard(frame.id),
+            data: frame.data,
+            fdf: frame.fd,
+            brs: frame.brs,
+        }
+    }
+}
+
+impl TryFrom<WireFrame> for CanFrame {
+    type Error = RegisterError;
+
+    fn try_from(frame: WireFrame) -> Result<Self, Self::Error> {
+        frame.validate()?;
+        let CanId::Standard(id) = frame.id else {
+            return Err(Configuration);
+        };
+        Ok(Self {
+            id,
+            data: frame.data,
+            fd: frame.fdf,
+            brs: frame.brs,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 struct Fifo {
@@ -81,10 +203,36 @@ impl Fifo {
     }
 }
 
-fn element(config: u32, esc: u32, index: u32) -> core::ops::Range<usize> {
+fn element(config: u32, esc: u32, index: u32) -> Range<usize> {
     let stride = 8 + [8, 12, 16, 20, 24, 32, 48, 64][(esc & 7) as usize];
     let start = (config & 0xfffc) as usize + index as usize * stride;
     start..start + stride
+}
+
+fn slot_mask(size: u32) -> u32 {
+    ((1u64 << size) - 1) as u32
+}
+
+#[derive(Clone, Copy)]
+enum RxStorage {
+    Discard,
+    Fifo(usize),
+    Dedicated(u32),
+}
+
+#[derive(Clone, Copy)]
+struct RxFilter {
+    storage: RxStorage,
+    header: u32,
+    priority: Option<u32>,
+}
+
+impl RxFilter {
+    const REJECT: Self = Self {
+        storage: RxStorage::Discard,
+        header: 0,
+        priority: None,
+    };
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +242,8 @@ struct Controller {
     rx: [Fifo; 2],
     tx: Fifo,
     lec: Option<u32>,
+    rec: u8,
+    recovery_bits: u32,
 }
 
 impl Default for Controller {
@@ -103,12 +253,15 @@ impl Default for Controller {
         regs[1] = 0x8765_4321;
         regs[DBTP] = 0xa33;
         regs[PSR] = 0x700;
+        regs[XIDAM] = EXT_ID_MASK;
         Self {
             regs,
             recovery: FdcanRecovery::default(),
             rx: Default::default(),
             tx: Fifo::default(),
             lec: None,
+            rec: 0,
+            recovery_bits: 0,
         }
     }
 }
@@ -122,7 +275,7 @@ impl Controller {
     }
 
     fn flags(&self) -> u32 {
-        self.regs[IR] | self.recovery_reg(0x50)
+        self.regs[IR] | (self.recovery_reg(0x50) & !(ERROR_STATUS << 18))
     }
 
     fn lines(&self) -> [bool; 2] {
@@ -138,6 +291,10 @@ impl Controller {
         self.regs[TXBC] >> 24 & 63
     }
 
+    fn dedicated(&self) -> u32 {
+        self.regs[TXBC] >> 16 & 63
+    }
+
     fn queue(&self) -> bool {
         self.regs[TXBC] & QUEUE != 0
     }
@@ -148,33 +305,41 @@ impl Controller {
 
     fn read(&mut self, reg: usize) -> Result<u32, RegisterError> {
         Ok(match reg {
-            CCCR | NBTP | IR => self.recovery.read32(reg as u32 * 4)? | self.regs[reg],
+            CCCR | NBTP => self.recovery.read32(reg as u32 * 4)? | self.regs[reg],
+            IR => self.flags(),
             PSR => {
                 let extra = core::mem::replace(&mut self.regs[PSR], 0x700);
                 let psr = self.recovery.read32(0x44)?;
-                psr & !0x707 | extra | self.error_state() | self.lec.take().unwrap_or(psr & 7)
+                psr & 0x18 | extra | self.error_state(psr & BO) | self.lec.take().unwrap_or(psr & 7)
             }
             ECR => {
+                let rec = if self.recovery_reg(0x44) & BO != 0 && self.recovery_reg(0x18) & 1 == 0 {
+                    (self.recovery_bits / 11).min(127) << 8
+                } else {
+                    u32::from(self.rec.min(127)) << 8 | u32::from(self.rec >= 128) << 15
+                };
                 let old = self.regs[ECR];
                 self.regs[ECR] &= 255;
-                old
+                old | rec
             }
             TXFQS if self.queue() && self.tx_size() != 0 => {
-                let mask = self.free_mask();
+                let mask = self.fifo_free_mask();
                 if mask == 0 {
                     1 << 21
                 } else {
-                    self.tx.put << 16
+                    (self.tx.put + self.dedicated()) << 16
                 }
             }
             0 | 1 | DBTP | TEST | TSCC | TSCV | TDCR | IE | ILS | ILE | GFC | SIDFC | XIDFC
-            | RXF0C | RXF0A | RXBC | RXF1C | RXF1A | RXESC | TXBC | TXESC | TXBRP | TXBTO
-            | TXBTIE | TXEFC => self.regs[reg],
+            | XIDAM | HPMS | NDAT1 | NDAT2 | RXF0C | RXF0A | RXBC | RXF1C | RXF1A | RXESC
+            | TXBC | TXESC | TXBRP | TXBTO | TXBTIE | TXEFC => self.regs[reg],
             TXBAR => 0,
             TXFQS if self.tx_size() == 0 => 0,
             TXFQS => {
                 let free = self.tx_size() - self.tx.fill;
-                free | self.tx.indices() | u32::from(free == 0) << 21
+                free | (self.tx.get + self.dedicated()) << 8
+                    | (self.tx.put + self.dedicated()) << 16
+                    | u32::from(free == 0) << 21
             }
             RXF0S | RXF1S => {
                 let n = usize::from(reg == RXF1S);
@@ -187,25 +352,30 @@ impl Controller {
         })
     }
 
-    fn free_mask(&self) -> u32 {
-        ((1u64 << self.tx_size()) - 1) as u32 & !self.regs[TXBRP]
+    fn fifo_free_mask(&self) -> u32 {
+        slot_mask(self.tx_size()) & !(u64::from(self.regs[TXBRP]) >> self.dedicated()) as u32
     }
 
     fn write(&mut self, reg: usize, value: u32) -> Result<(), RegisterError> {
         let config = self.recovery_reg(0x18) & 2 != 0;
         match reg {
             CCCR => {
-                if value & !0x303 != 0 {
+                let modes = FDOE | BRSE | MON;
+                if value & !(modes | 3) != 0 {
                     return Err(Configuration);
                 }
-                if !config && value & 0x300 != self.regs[CCCR] {
+                if !config
+                    && (value & (FDOE | BRSE) != self.regs[CCCR] & (FDOE | BRSE)
+                        || value & MON & !self.regs[CCCR] != 0)
+                {
                     return Err(State);
                 }
                 self.recovery.write32(0x18, value & 3)?;
-                self.regs[CCCR] = value & 0x300;
+                self.regs[CCCR] = value & modes;
                 if !config && self.recovery_reg(0x18) & 2 != 0 {
                     self.tx = Fifo::default();
                     self.rx = Default::default();
+                    self.regs[HPMS] = 0;
                     self.regs[TXBRP] = 0;
                     self.regs[TXBTO] = 0;
                 }
@@ -218,6 +388,7 @@ impl Controller {
             IE | ILS if value >> 30 == 0 => self.regs[reg] = value,
             ILE if value <= 3 => self.regs[reg] = value,
             TXBTIE => self.regs[reg] = value,
+            NDAT1 | NDAT2 => self.regs[reg] &= !value,
             TSCV => self.regs[TSCV] = 0,
             RXF0A | RXF1A => {
                 let n = usize::from(reg == RXF1A);
@@ -229,9 +400,11 @@ impl Controller {
                     return Err(State);
                 }
                 let size = self.tx_size();
-                let add = value & self.free_mask();
+                let dedicated = self.dedicated();
+                let add = value & slot_mask(dedicated + size) & !self.regs[TXBRP];
+                let fifo_add = (u64::from(add) >> dedicated) as u32;
                 let mut put = self.tx.put;
-                let mut remaining = add;
+                let mut remaining = fifo_add;
                 while !self.queue() && remaining != 0 {
                     if remaining & (1 << put) == 0 {
                         return Err(State);
@@ -242,30 +415,34 @@ impl Controller {
                 self.regs[TXBRP] |= add;
                 self.regs[TXBTO] &= !add;
                 // §61.4.2. The queue put index cycles past requested slots.
-                if self.queue() && self.free_mask() != 0 {
-                    while self.regs[TXBRP] & (1 << put) != 0 {
+                if self.queue() && self.fifo_free_mask() != 0 {
+                    while self.fifo_free_mask() & (1 << put) == 0 {
                         put = (put + 1) % size;
                     }
                 }
                 self.tx.put = put;
-                self.tx.fill += add.count_ones();
+                self.tx.fill += fifo_add.count_ones();
             }
             IE | ILS | ILE => return Err(Configuration),
             _ => {
                 let valid = match reg {
                     TEST => value == 0,
-                    DBTP => value & !0x1f_1fff == 0,
+                    DBTP => value & !0x9f_1fff == 0 && value & 15 <= (value >> 4) & 15,
                     TDCR => value & !0x7f7f == 0,
                     TSCC => value <= 1,
                     GFC => value <= 63,
                     SIDFC => value & 0xff00_0003 == 0 && value >> 16 <= 128,
                     XIDFC => value & 0xff80_0003 == 0 && value >> 16 <= 64,
+                    XIDAM => value <= EXT_ID_MASK,
                     RXF0C | RXF1C => {
                         value & 0x8080_0003 == 0 && (value >> 16) & 127 <= 64 && value >> 24 <= 64
                     }
                     RXBC => value & !0xfffc == 0,
                     RXESC => value & !0x777 == 0,
-                    TXBC => value & 0x80ff_0003 == 0 && (value >> 24) & 63 <= 32,
+                    TXBC => {
+                        value & 0x80c0_0003 == 0
+                            && ((value >> 16) & 63) + ((value >> 24) & 63) <= 32
+                    }
                     TXESC => value <= 7,
                     TXEFC => {
                         value & 0xc0c0_0003 == 0 && (value >> 16) & 63 <= 32 && value >> 24 <= 32
@@ -295,86 +472,148 @@ impl Controller {
             }
             self.regs[TSCV] = time as u32 & 65535;
         }
-        let off = self.recovery_reg(0x44) & 128 != 0;
+        let old = self.error_state(self.recovery_reg(0x44) & BO);
+        if old & BO != 0 && self.recovery_reg(0x18) & 1 == 0 {
+            self.recovery_bits = match level {
+                CanLevel::Recessive => self.recovery_bits.saturating_add(bits),
+                CanLevel::Dominant if bits != 0 => self.recovery_bits / 11 * 11,
+                CanLevel::Dominant => self.recovery_bits,
+            };
+        }
         self.recovery.observe_bits(level, bits);
-        if off && self.recovery_reg(0x44) & 128 == 0 {
+        if old & BO != 0 && self.recovery_reg(0x44) & BO == 0 {
             self.regs[ECR] &= !255;
+            self.rec = 0;
+            self.recovery_bits = 0;
+            self.latch_status_changes(old);
         }
     }
 
-    fn error_state(&self) -> u32 {
-        match self.regs[ECR] & 255 {
-            0..=95 => 0,
-            96..=127 => 0x40,
-            _ => 0x60,
+    fn listening(&self) -> bool {
+        self.recovery_reg(0x44) & 0x18 == 8
+    }
+
+    fn active(&self) -> bool {
+        self.listening() && self.regs[CCCR] & MON == 0
+    }
+
+    fn tec(&self) -> u32 {
+        self.regs[ECR] & 255
+    }
+
+    fn error_state(&self, bus_off: u32) -> u32 {
+        let count = self.tec().max(u32::from(self.rec));
+        bus_off | (u32::from(count >= 128) * EP) | (u32::from(count >= 96) * EW)
+    }
+
+    fn latch_status_changes(&mut self, old: u32) {
+        self.regs[IR] |= (old ^ self.error_state(self.recovery_reg(0x44) & BO)) << 18;
+    }
+
+    fn set_error_counts(&mut self, tec: u32, rec: u8) {
+        let old = self.error_state(self.recovery_reg(0x44) & BO);
+        self.regs[ECR] = (self.regs[ECR] & !255) | tec;
+        self.rec = rec;
+        self.latch_status_changes(old);
+    }
+
+    fn log_error(&mut self, lec: u32, counter_incremented: bool) {
+        self.regs[IR] |= PEA;
+        self.lec = Some(lec);
+        if counter_incremented {
+            if self.regs[ECR] >> 16 == 255 {
+                self.regs[IR] |= ELO;
+            } else {
+                self.regs[ECR] += 1 << 16;
+            }
         }
     }
 
-    fn set_tec(&mut self, count: u32) {
-        let old = self.error_state();
-        self.regs[ECR] = self.regs[ECR] & !255 | count;
-        self.regs[IR] |= (old ^ self.error_state()) << 18;
-    }
-
-    fn error(&mut self, ram: &[u8]) -> Result<(), RegisterError> {
-        self.pending(ram)?.ok_or(State)?;
-        self.regs[IR] |= 1 << 27;
-        self.lec = Some(5);
-        if self.regs[ECR] >> 16 == 255 {
-            self.regs[IR] |= ELO;
+    fn tx_error(&mut self, ack: bool) -> Result<(), RegisterError> {
+        let tec = self.tec();
+        // ISO 11898-1:2015 §12.1.4.2. A missing ACK on an otherwise idle
+        // bus does not increase TEC once the transmitter is error passive.
+        let count = if ack {
+            tec.max((tec + 8).min(128))
         } else {
-            self.regs[ECR] += 1 << 16;
-        }
-        let count = (self.regs[ECR] & 255) + 8;
+            tec + 8
+        };
         if count > 255 {
-            self.recovery.inject_bus_off()?
+            let old = self.error_state(0);
+            self.recovery.inject_bus_off()?;
+            self.regs[ECR] |= 255;
+            self.latch_status_changes(old);
         } else {
-            self.set_tec(count)
+            self.set_error_counts(count, self.rec);
         }
+        self.log_error(if ack { 3 } else { 5 }, count != tec);
         Ok(())
     }
 
-    fn pending(&self, ram: &[u8]) -> Result<Option<(u32, CanFrame)>, RegisterError> {
-        if self.recovery.tx_inhibited() || self.tx.fill == 0 {
+    fn rx_error(&mut self, severe: bool) -> Result<(), RegisterError> {
+        if !self.listening() {
+            return Err(State);
+        }
+        let count = self.rec.saturating_add(if severe { 8 } else { 1 });
+        self.log_error(if severe { 5 } else { 1 }, count != self.rec);
+        self.set_error_counts(self.tec(), count);
+        Ok(())
+    }
+
+    fn pending(&self, ram: &[u8]) -> Result<Option<(u32, WireFrame)>, RegisterError> {
+        if self.recovery.tx_inhibited() || self.regs[CCCR] & MON != 0 {
             return Ok(None);
         }
-        if !self.queue() {
-            return Ok(Some((self.tx.get, self.frame(ram, self.tx.get)?)));
-        }
+        let dedicated = self.dedicated();
+        let mask = if self.queue() {
+            self.regs[TXBRP]
+        } else {
+            let head = if self.tx.fill == 0 {
+                0
+            } else {
+                1 << (self.tx.get + dedicated)
+            };
+            self.regs[TXBRP] & (head | slot_mask(dedicated))
+        };
         let mut best = None;
-        for i in 0..self.tx_size() {
-            if self.regs[TXBRP] & (1 << i) != 0 {
-                let frame = self.frame(ram, i)?;
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, f): &(u32, CanFrame)| f.id > frame.id)
-                {
-                    best = Some((i, frame))
-                }
+        let mut pending = mask;
+        while pending != 0 {
+            let index = pending.trailing_zeros();
+            pending &= pending - 1;
+            let frame = self.frame(ram, index)?;
+            if best
+                .as_ref()
+                .is_none_or(|(_, other): &(u32, WireFrame)| frame.id < other.id)
+            {
+                best = Some((index, frame));
             }
         }
         Ok(best)
     }
 
-    fn frame(&self, ram: &[u8], index: u32) -> Result<CanFrame, RegisterError> {
+    fn frame(&self, ram: &[u8], index: u32) -> Result<WireFrame, RegisterError> {
         let bytes = ram
             .get(element(self.regs[TXBC], self.regs[TXESC], index))
             .ok_or(Configuration)?;
         let id = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| Configuration)?);
         let header = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| Configuration)?);
-        if id & (3 << 29) != 0 || header & (1 << 23) != 0 {
+        if id & RTR != 0 || header & (1 << 23) != 0 {
             return Err(Configuration);
         }
-        let fd = header & FDF != 0 && self.regs[CCCR] & FDOE != 0;
-        let brs = fd && header & BRS != 0 && self.regs[CCCR] & BRSE != 0;
+        let fdf = header & FDF != 0 && self.regs[CCCR] & FDOE != 0;
+        let brs = fdf && header & BRS != 0 && self.regs[CCCR] & BRSE != 0;
         let dlc = ((header >> 16) & 15) as usize;
-        let len = if fd { LENGTHS[dlc] } else { dlc.min(8) };
-        let mut data = bytes[8..].to_vec();
+        let len = if fdf { LENGTHS[dlc] } else { dlc.min(8) };
+        let mut data = bytes[8..][..len.min(bytes.len() - 8)].to_vec();
         data.resize(len, 0xcc);
-        Ok(CanFrame {
-            id: ((id >> 18) & 2047) as u16,
+        Ok(WireFrame {
+            id: if id & XTD == 0 {
+                CanId::Standard(((id >> 18) & STD_ID_MASK) as u16)
+            } else {
+                CanId::Extended(id & EXT_ID_MASK)
+            },
             data,
-            fd,
+            fdf,
             brs,
         })
     }
@@ -387,119 +626,233 @@ impl Controller {
         }
     }
 
+    fn complete_tx(&mut self, index: u32, frame: &WireFrame) {
+        let mask = 1 << index;
+        if let Some(slot) = index.checked_sub(self.dedicated()) {
+            let size = self.tx_size();
+            if self.queue() {
+                if self.fifo_free_mask() == 0 {
+                    self.tx.put = slot;
+                }
+            } else {
+                self.tx.get = (slot + 1) % size;
+                if self.tx.fill == 1 {
+                    self.regs[IR] |= TFE;
+                }
+            }
+            self.tx.fill -= 1;
+        }
+        self.set_error_counts(self.tec().saturating_sub(1), self.rec);
+        self.success(frame.brs);
+        self.regs[TXBRP] &= !mask;
+        self.regs[TXBTO] |= mask;
+        if self.regs[TXBTIE] & mask != 0 {
+            self.regs[IR] |= TC;
+        }
+    }
+
     fn arbitrate(
         &mut self,
         ram: &mut [u8],
-        peer: Option<&CanFrame>,
-    ) -> Result<Option<CanFrame>, RegisterError> {
+        peer: Option<&WireFrame>,
+        standard_only: bool,
+    ) -> Result<Option<WireFrame>, RegisterError> {
         let local = self.pending(ram)?;
         if let Some(other) = peer {
-            if self.recovery_reg(0x44) & 0x18 != 8 {
+            if !self.listening() {
                 return Err(State);
             }
-            if other.id > 2047
-                || !LENGTHS.contains(&other.data.len())
-                || (!other.fd && (other.brs || other.data.len() > 8))
-                || (other.fd && self.regs[CCCR] & FDOE == 0)
+            other.validate()?;
+            if (other.fdf && self.regs[CCCR] & FDOE == 0)
+                || local.as_ref().is_some_and(|(_, f)| f.id == other.id)
             {
                 return Err(Configuration);
             }
-            if local.as_ref().is_some_and(|(_, f)| f.id == other.id) {
-                return Err(Configuration);
-            }
             if local.as_ref().is_none_or(|(_, f)| other.id < f.id) {
-                self.receive(ram, other)?;
+                let filter = self.prepare_rx(ram, other.id, false)?;
+                self.receive(ram, other, filter, None);
                 return Ok(None);
             }
         }
-
         if let Some((index, frame)) = local {
-            let mask = 1 << index;
-            if self.queue() {
-                if self.free_mask() == 0 {
-                    self.tx.put = index;
-                }
-                self.tx.fill -= 1;
-            } else {
-                self.tx.release(index, self.tx_size()).ok_or(State)?;
+            if standard_only && matches!(frame.id, CanId::Extended(_)) {
+                return Err(Configuration);
             }
-            self.set_tec((self.regs[ECR] & 255).saturating_sub(1));
-            self.success(frame.brs);
-            self.regs[TXBRP] &= !mask;
-            self.regs[TXBTO] |= mask;
-            if self.regs[TXBTIE] & mask != 0 {
-                self.regs[IR] |= TC;
-            }
-            if self.tx.fill == 0 && !self.queue() {
-                self.regs[IR] |= 1 << 11;
-            }
+            self.complete_tx(index, &frame);
             return Ok(Some(frame));
         }
         Ok(None)
     }
 
-    fn filter(&self, ram: &[u8], id: u16) -> Result<Option<(usize, u32)>, RegisterError> {
-        let config = self.regs[SIDFC];
-        let base = (config & 0xfffc) as usize;
-        let id = u32::from(id);
-        for i in 0..config >> 16 {
-            let start = base + 4 * i as usize;
-            let bytes = ram.get(start..start + 4).ok_or(Configuration)?;
-            let word = u32::from_le_bytes(bytes.try_into().map_err(|_| Configuration)?);
-            let action = (word >> 27) & 7;
-            let a = (word >> 16) & 2047;
-            let b = word & 2047;
-            if action >= 4 {
-                return Err(Configuration);
-            }
-            let matches = match word >> 30 {
-                0 => (a..=b).contains(&id),
-                1 => id == a || id == b,
-                2 => (a ^ id) & b == 0,
-                _ => false,
-            };
-            if action != 0 && matches {
-                return Ok((action != 3).then_some(((action - 1) as usize, i << 24)));
-            }
+    // RM0468 Rev 3 §§61.4.21–22 and 61.5.19–25. Return the first enabled match.
+    fn filter(&self, ram: &[u8], id: CanId, remote: bool) -> Result<RxFilter, RegisterError> {
+        let extended = matches!(id, CanId::Extended(_));
+        let (config, raw, mask, stride, remote_reject, nonmatching_shift) = match id {
+            CanId::Standard(id) => (SIDFC, u32::from(id), STD_ID_MASK, 4, 2, 4),
+            CanId::Extended(id) => (XIDFC, id, self.regs[XIDAM], 8, 1, 2),
+        };
+        if remote && self.regs[GFC] & remote_reject != 0 {
+            return Ok(RxFilter::REJECT);
         }
-        let fifo = self.regs[GFC] >> 4;
-        Ok((fifo < 2).then_some((fifo as usize, 1 << 31)))
+        let config = self.regs[config];
+        let base = (config & 0xfffc) as usize;
+        for i in 0..config >> 16 {
+            let start = base + stride * i as usize;
+            let bytes = ram.get(start..start + stride).ok_or(Configuration)?;
+            let first = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| Configuration)?);
+            let (action, kind, a, b) = if extended {
+                let second = u32::from_le_bytes(bytes[4..].try_into().map_err(|_| Configuration)?);
+                (
+                    first >> 29,
+                    second >> 30,
+                    first & EXT_ID_MASK,
+                    second & EXT_ID_MASK,
+                )
+            } else {
+                (
+                    first >> 27 & 7,
+                    first >> 30,
+                    first >> 16 & STD_ID_MASK,
+                    first & STD_ID_MASK,
+                )
+            };
+            let masked = raw & mask;
+            if action == 7 {
+                if masked != a {
+                    continue;
+                }
+                if b & 0x600 != 0 {
+                    return Err(Configuration);
+                }
+                let index = b & 63;
+                if self.regs[NDAT1 + (index / 32) as usize] & (1 << (index % 32)) == 0 {
+                    return Ok(RxFilter {
+                        storage: RxStorage::Dedicated(index),
+                        header: i << 24,
+                        priority: None,
+                    });
+                }
+                continue;
+            }
+            let matches = match kind {
+                0 => (a..=b).contains(&masked),
+                1 => masked == a || masked == b,
+                2 => (a ^ masked) & b == 0,
+                _ => extended && (a..=b).contains(&raw),
+            };
+            if action == 0 || !matches {
+                continue;
+            }
+            let storage = match action {
+                1 | 5 => RxStorage::Fifo(0),
+                2 | 6 => RxStorage::Fifo(1),
+                _ => RxStorage::Discard,
+            };
+            return Ok(RxFilter {
+                storage,
+                header: i << 24,
+                priority: (action >= 4).then_some(u32::from(extended) << 15 | i << 8),
+            });
+        }
+        let fifo = (self.regs[GFC] >> nonmatching_shift) & 3;
+        Ok(if fifo < 2 {
+            RxFilter {
+                storage: RxStorage::Fifo(fifo as usize),
+                header: 1 << 31,
+                priority: None,
+            }
+        } else {
+            RxFilter::REJECT
+        })
     }
 
-    fn receive(&mut self, ram: &mut [u8], frame: &CanFrame) -> Result<(), RegisterError> {
-        if let Some((n, filter)) = self.filter(ram, frame.id)? {
-            let size = self.rx_size(n);
-            let fifo = &mut self.rx[n];
-            if fifo.fill == size {
-                self.regs[IR] |= 8 << (4 * n);
-            } else {
-                let config = self.regs[[RXF0C, RXF1C][n]];
-                let range = element(config, self.regs[RXESC] >> (4 * n), fifo.put);
-                let bytes = ram.get_mut(range).ok_or(Configuration)?;
-                let dlc = LENGTHS
-                    .iter()
-                    .position(|&len| len == frame.data.len())
-                    .ok_or(Configuration)? as u32;
-                let header = filter
-                    | dlc << 16
-                    | u32::from(frame.fd) << 21
-                    | u32::from(frame.brs) << 20
-                    | self.regs[TSCV];
-                bytes[..4].copy_from_slice(&(u32::from(frame.id) << 18).to_le_bytes());
-                bytes[4..8].copy_from_slice(&header.to_le_bytes());
-                let len = frame.data.len().min(bytes.len() - 8);
-                bytes[8..8 + len].copy_from_slice(&frame.data[..len]);
-                fifo.push(size);
-                let watermark = fifo.fill == config >> 24;
-                let flags = 1 | u32::from(watermark) << 1 | u32::from(fifo.fill == size) << 2;
-                self.regs[IR] |= flags << (4 * n);
+    fn rx_element(&self, storage: RxStorage) -> Option<Range<usize>> {
+        match storage {
+            RxStorage::Fifo(n) if self.rx[n].fill < self.rx_size(n) => Some(element(
+                self.regs[[RXF0C, RXF1C][n]],
+                self.regs[RXESC] >> (4 * n),
+                self.rx[n].put,
+            )),
+            RxStorage::Dedicated(index) => {
+                Some(element(self.regs[RXBC], self.regs[RXESC] >> 8, index))
             }
+            _ => None,
         }
+    }
+
+    fn prepare_rx(&self, ram: &[u8], id: CanId, remote: bool) -> Result<RxFilter, RegisterError> {
+        let filter = self.filter(ram, id, remote)?;
+        if self
+            .rx_element(filter.storage)
+            .is_some_and(|range| range.end > ram.len())
+        {
+            return Err(Configuration);
+        }
+        Ok(filter)
+    }
+
+    fn receive(
+        &mut self,
+        ram: &mut [u8],
+        frame: &WireFrame,
+        filter: RxFilter,
+        remote_dlc: Option<u8>,
+    ) {
+        if let Some(range) = self.rx_element(filter.storage) {
+            let bytes = &mut ram[range];
+            let dlc = remote_dlc.map_or_else(
+                || {
+                    LENGTHS
+                        .iter()
+                        .position(|&len| len == frame.data.len())
+                        .expect("valid DLC") as u32
+                },
+                u32::from,
+            );
+            let header = filter.header
+                | dlc << 16
+                | u32::from(frame.fdf) << 21
+                | u32::from(frame.brs) << 20
+                | self.regs[TSCV];
+            let id = frame.id.ram_word() | (u32::from(remote_dlc.is_some()) * RTR);
+            bytes[..4].copy_from_slice(&id.to_le_bytes());
+            bytes[4..8].copy_from_slice(&header.to_le_bytes());
+            let len = frame.data.len().min(bytes.len() - 8);
+            bytes[8..8 + len].copy_from_slice(&frame.data[..len]);
+        }
+
+        let mut priority_status = 0;
+        match filter.storage {
+            RxStorage::Fifo(n) => {
+                let size = self.rx_size(n);
+                let fifo = &mut self.rx[n];
+                if fifo.fill == size {
+                    priority_status = 1 << 6;
+                    self.regs[IR] |= 8 << (4 * n);
+                } else {
+                    priority_status = ((2 + n as u32) << 6) | fifo.put;
+                    fifo.push(size);
+                    let watermark = fifo.fill == self.regs[[RXF0C, RXF1C][n]] >> 24;
+                    let flags = 1 | u32::from(watermark) << 1 | u32::from(fifo.fill == size) << 2;
+                    self.regs[IR] |= flags << (4 * n);
+                }
+            }
+            RxStorage::Dedicated(index) => {
+                self.regs[NDAT1 + (index / 32) as usize] |= 1 << (index % 32);
+                self.regs[IR] |= DRX;
+            }
+            RxStorage::Discard => {}
+        }
+        if let Some(priority) = filter.priority {
+            self.regs[HPMS] = priority | priority_status;
+            self.regs[IR] |= HPM;
+        }
+
+        self.set_error_counts(self.tec(), self.rec.saturating_sub(1));
         self.success(frame.brs);
-        if frame.fd {
+        if frame.fdf {
             self.regs[PSR] = self.regs[PSR] & !0x1000 | 0x2000 | u32::from(frame.brs) << 12;
         }
-        Ok(())
     }
 }
 
@@ -538,6 +891,14 @@ fn bus_index(bus: u8) -> Result<usize, RegisterError> {
     Ok(usize::from(bus - 1))
 }
 
+fn doubleword(addr: u32) -> Result<Range<usize>, RegisterError> {
+    if !addr.is_multiple_of(8) || !(RAM..=RAM_END - 7).contains(&addr) {
+        return Err(Access);
+    }
+    let start = (addr - RAM) as usize;
+    Ok(start..start + 8)
+}
+
 impl FdcanBank {
     /// Read one aligned RAM, CCU or controller word. ECR and PSR consume indications.
     pub fn read32(&mut self, addr: u32) -> Result<u32, RegisterError> {
@@ -545,7 +906,7 @@ impl FdcanBank {
             return Err(Access);
         }
         match addr {
-            RAM..=0x4000_d3ff => {
+            RAM..=RAM_END => {
                 let i = (addr - RAM) as usize;
                 Ok(u32::from_le_bytes(
                     self.ram[i..i + 4].try_into().map_err(|_| Access)?,
@@ -566,7 +927,7 @@ impl FdcanBank {
             return Err(Access);
         }
         match addr {
-            RAM..=0x4000_d3ff => {
+            RAM..=RAM_END => {
                 let i = (addr - RAM) as usize;
                 self.ram[i..i + 4].copy_from_slice(&value.to_le_bytes());
             }
@@ -593,6 +954,20 @@ impl FdcanBank {
         Ok(())
     }
 
+    /// Read one aligned little-endian doubleword from message RAM.
+    pub fn read64(&self, addr: u32) -> Result<u64, RegisterError> {
+        let range = doubleword(addr)?;
+        Ok(u64::from_le_bytes(
+            self.ram[range].try_into().map_err(|_| Access)?,
+        ))
+    }
+
+    /// Write one aligned little-endian doubleword to message RAM.
+    pub fn write64(&mut self, addr: u32, value: u64) -> Result<(), RegisterError> {
+        self.ram[doubleword(addr)?].copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
     /// Supply sampled nominal bits for integration and bus-off recovery.
     pub fn observe_bits(
         &mut self,
@@ -604,27 +979,82 @@ impl FdcanBank {
         Ok(())
     }
 
-    /// Inspect the FIFO head or the queue element with the lowest standard ID.
-    /// Reject malformed or out-of-bounds message elements.
+    /// Inspect the offered transmission through the standard-frame interface.
+    /// Reject malformed or out-of-bounds message elements and extended identifiers.
     pub fn pending(&self, bus: u8) -> Result<Option<CanFrame>, RegisterError> {
-        Ok(self.controllers[bus_index(bus)?]
+        self.controllers[bus_index(bus)?]
             .pending(&self.ram)?
-            .map(|(_, frame)| frame))
+            .map(|(_, frame)| CanFrame::try_from(frame))
+            .transpose()
     }
 
-    /// Resolve an acknowledged frame against an optional peer. Return a local winner.
+    /// Resolve an acknowledged standard frame against an optional peer. Return a local winner.
     /// Reject ties, invalid frames, invalid RAM layouts and unsynchronized reception.
     pub fn arbitrate(
         &mut self,
         bus: u8,
         peer: Option<&CanFrame>,
     ) -> Result<Option<CanFrame>, RegisterError> {
-        self.controllers[bus_index(bus)?].arbitrate(&mut self.ram, peer)
+        let peer = peer.cloned().map(WireFrame::from);
+        self.controllers[bus_index(bus)?]
+            .arbitrate(&mut self.ram, peer.as_ref(), true)?
+            .map(CanFrame::try_from)
+            .transpose()
+    }
+
+    /// Resolve an acknowledged standard or extended frame against an optional peer.
+    /// Return the frame only when the local controller wins. Use [`CanBus`] to model ACK loss.
+    pub fn arbitrate_wire(
+        &mut self,
+        bus: u8,
+        peer: Option<WireFrame>,
+    ) -> Result<Option<WireFrame>, RegisterError> {
+        self.controllers[bus_index(bus)?].arbitrate(&mut self.ram, peer.as_ref(), false)
+    }
+
+    /// Receive an externally completed Classical CAN remote frame with its DLC.
+    /// Acceptance follows GFC.RRFS or GFC.RRFE and the corresponding filter list.
+    pub fn receive_remote(&mut self, bus: u8, id: CanId, dlc: u8) -> Result<(), RegisterError> {
+        let controller = &mut self.controllers[bus_index(bus)?];
+        if !controller.listening() {
+            return Err(State);
+        }
+        if !id.valid() || dlc > 15 {
+            return Err(Configuration);
+        }
+        let filter = controller.prepare_rx(&self.ram, id, true)?;
+        let frame = WireFrame {
+            id,
+            data: Vec::new(),
+            fdf: false,
+            brs: false,
+        };
+        controller.receive(&mut self.ram, &frame, filter, Some(dlc));
+        Ok(())
     }
 
     /// Fail the next pending attempt with a nominal bit error. Requires a ready bus.
     pub fn tx_bit_error(&mut self, bus: u8) -> Result<(), RegisterError> {
-        self.controllers[bus_index(bus)?].error(&self.ram)
+        self.tx_error(bus, false)
+    }
+
+    /// Fail the next pending attempt with an ACK error and leave the request armed.
+    /// Repeated missing ACKs alone reach Error Passive and keep the controller on the bus.
+    pub fn tx_ack_error(&mut self, bus: u8) -> Result<(), RegisterError> {
+        self.tx_error(bus, true)
+    }
+
+    fn tx_error(&mut self, bus: u8, ack: bool) -> Result<(), RegisterError> {
+        let controller = &mut self.controllers[bus_index(bus)?];
+        controller.pending(&self.ram)?.ok_or(State)?;
+        controller.tx_error(ack)
+    }
+
+    /// Supply a nominal receive error on a synchronized controller.
+    /// A normal error adds one to REC and records a stuff error. A severe error
+    /// adds eight and records a dominant bit error.
+    pub fn rx_error(&mut self, bus: u8, severe: bool) -> Result<(), RegisterError> {
+        self.controllers[bus_index(bus)?].rx_error(severe)
     }
 
     /// Return enabled lines selected through IE, ILS and ILE.
@@ -635,5 +1065,80 @@ impl FdcanBank {
                 .zip(irqs)
                 .filter_map(|(high, irq)| high.then_some(irq))
         })
+    }
+}
+
+/// An atomic arbitration opportunity shared by any number of CAN controllers.
+///
+/// Each entry selects one controller from its bank. Active controllers have integrated
+/// onto the bus and are outside INIT, Bus-Off and bus monitoring mode.
+#[derive(Debug)]
+pub struct CanBus;
+
+impl CanBus {
+    /// Resolve the offered frames and deliver the winner to other active controllers.
+    /// The first result field is the winning index in `nodes`, or `None` for the peer.
+    /// A supplied peer can acknowledge a winning local frame. An unacknowledged attempt
+    /// leaves the local request pending and returns `Ok(None)`.
+    ///
+    /// Duplicate offered IDs return [`RegisterError::State`]. Invalid frames and message
+    /// RAM layouts fail before a successful transmission or reception is committed.
+    pub fn arbitrate(
+        nodes: &mut [(&mut FdcanBank, u8)],
+        external_peer: Option<WireFrame>,
+    ) -> Result<Option<(Option<usize>, WireFrame)>, RegisterError> {
+        let peer_present = external_peer.is_some();
+        let mut ids = BTreeSet::new();
+        if let Some(peer) = &external_peer {
+            peer.validate()?;
+            ids.insert(peer.id);
+        }
+        let mut winner = external_peer.map(|frame| (None, frame));
+        let mut listeners = Vec::new();
+        for (node, (bank, bus)) in nodes.iter().enumerate() {
+            let index = bus_index(*bus)?;
+            let controller = &bank.controllers[index];
+            if !controller.active() {
+                continue;
+            }
+            listeners.push((node, index));
+            if let Some((slot, frame)) = controller.pending(&bank.ram)? {
+                if !ids.insert(frame.id) {
+                    return Err(State);
+                }
+                if winner.as_ref().is_none_or(|(_, other)| frame.id < other.id) {
+                    winner = Some((Some((node, index, slot)), frame));
+                }
+            }
+        }
+
+        let Some((sender, frame)) = winner else {
+            return Ok(None);
+        };
+        if let Some((node, index, _)) = sender
+            && !peer_present
+            && listeners.len() == 1
+        {
+            nodes[node].0.controllers[index].tx_error(true)?;
+            return Ok(None);
+        }
+
+        let sender_node = sender.map(|(node, _, _)| node);
+        let mut receptions = Vec::new();
+        for (node, index) in listeners {
+            if Some(node) != sender_node {
+                let bank = &nodes[node].0;
+                let filter = bank.controllers[index].prepare_rx(&bank.ram, frame.id, false)?;
+                receptions.push((node, index, filter));
+            }
+        }
+        if let Some((node, index, slot)) = sender {
+            nodes[node].0.controllers[index].complete_tx(slot, &frame);
+        }
+        for (node, index, filter) in receptions {
+            let bank = &mut nodes[node].0;
+            bank.controllers[index].receive(&mut bank.ram, &frame, filter, None);
+        }
+        Ok(Some((sender_node, frame)))
     }
 }

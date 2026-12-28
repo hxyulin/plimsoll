@@ -35,7 +35,7 @@ pub enum CacheHazard {
     TcmUnreachable,
     /// D2 SRAM1 (`0x3000_0000..0x3000_8000`) was accessed by DMA without its AHB2 clock enabled.
     UnclockedD2Sram,
-    /// `SCB.CCR.DC` was enabled without first invalidating all 256 sets × 4 ways via `DCISW`.
+    /// `SCB.CCR.DC` was enabled before invalidating all 256 sets × 4 ways via `DCISW` or `DCCISW`.
     UninvalidatedDcache,
     /// DMA touched a memory address that is Normal Cacheable while `SCB.CCR.DC == 1`.
     CacheableDmaRegion,
@@ -198,13 +198,13 @@ pub struct Scb {
     bfar: u32,
     csselr: u32,
     maintenance: Option<(u32, u32)>,
-    // 256 sets × 4 ways = 1,024 L1 D-cache lines invalidated via DCISW since reset.
+    // 256 sets × 4 ways = 1,024 L1 D-cache lines invalidated since reset.
     dcache_inv_bits: [u64; 16],
     dcache_enabled_dirty: bool,
 }
 
 impl Scb {
-    /// Last write to ICIALLU, DCISW, DCIMVAC or DCCMVAC.
+    /// Last write to ICIALLU or a modeled data-cache maintenance register.
     pub fn last_maintenance(&self) -> Option<(u32, u32)> {
         self.maintenance
     }
@@ -214,12 +214,13 @@ impl Scb {
         self.ccr & (1 << 16) != 0
     }
 
-    /// Whether all 256 sets × 4 ways of the 32 KiB L1 D-cache have been invalidated via `DCISW`.
+    /// Whether all 256 sets × 4 ways of the 32 KiB L1 D-cache have been invalidated
+    /// by set and way (`DCISW` or `DCCISW`).
     pub fn dcache_fully_invalidated(&self) -> bool {
         self.dcache_inv_bits.iter().all(|&word| word == u64::MAX)
     }
 
-    /// Whether `CCR.DC` was ever transitioned from 0 to 1 before a full `DCISW` invalidation sweep.
+    /// Whether `CCR.DC` was ever transitioned from 0 to 1 before a full invalidation sweep.
     pub fn dcache_enabled_without_invalidation(&self) -> bool {
         self.dcache_enabled_dirty
     }
@@ -261,7 +262,9 @@ impl Scb {
             }
             0xe000_ed84 => self.csselr,
             0xe000_ed88 => self.cpacr,
-            0xe000_ef50 | 0xe000_ef5c | 0xe000_ef60 | 0xe000_ef68 => 0,
+            // PM0253 Rev 6 Table 100 and §§4.8.2–3. Write-only, read as zero.
+            0xe000_ef50 | 0xe000_ef5c | 0xe000_ef60 | 0xe000_ef68 | 0xe000_ef6c | 0xe000_ef70
+            | 0xe000_ef74 => 0,
             _ => return Err(Access),
         })
     }
@@ -288,9 +291,10 @@ impl Scb {
             0xe000_ed84 => self.csselr = masked(v, 1)?,
             0xe000_ed88 if matches!(v, 0 | 0x0050_0000 | 0x00f0_0000) => self.cpacr = v,
             0xe000_ed88 => return Err(Configuration),
-            0xe000_ef50 | 0xe000_ef5c | 0xe000_ef60 | 0xe000_ef68 => {
-                if addr == 0xe000_ef60 {
-                    // PM0253 §4.8.5 DCISW: way in bits [31:30], set in bits [12:5] (256 sets, 4 ways).
+            0xe000_ef50 | 0xe000_ef5c | 0xe000_ef60 | 0xe000_ef68 | 0xe000_ef6c | 0xe000_ef70
+            | 0xe000_ef74 => {
+                if matches!(addr, 0xe000_ef60 | 0xe000_ef74) {
+                    // PM0253 Rev 6 §4.8.3: way in bits [31:30], set in bits [12:5].
                     let way = ((v >> 30) & 3) as usize;
                     let set = ((v >> 5) & 0xff) as usize;
                     let idx = way * 256 + set;
@@ -312,10 +316,17 @@ fn masked(value: u32, mask: u32) -> Result<u32, RegisterError> {
     }
 }
 
-/// Deterministic stimulus for RNG_DR. No entropy, health tests or startup latency.
+const RNGEN: u32 = 1 << 2;
+const RNG_IE: u32 = 1 << 3;
+const CONDRST: u32 = 1 << 30;
+const HTCR_KEY: u32 = 0x1759_0abc;
+
+/// Deterministic stimulus for RNG_DR. Health-test configuration is stored for readback.
 #[derive(Clone, Debug)]
 pub struct Rng {
     cr: u32,
+    htcr: u32,
+    htcr_unlocked: bool,
     state: u32,
 }
 
@@ -323,6 +334,8 @@ impl Default for Rng {
     fn default() -> Self {
         Self {
             cr: 0x0080_0000,
+            htcr: 0x5a4e,
+            htcr_unlocked: false,
             state: 1,
         }
     }
@@ -336,11 +349,46 @@ impl Rng {
 
     /// Ready interrupt, sampled while the AHB2 gate is open.
     pub fn interrupt_pending(&self) -> bool {
-        self.cr & 12 == 12
+        self.cr & RNG_IE != 0 && self.ready()
+    }
+
+    fn ready(&self) -> bool {
+        self.cr & (RNGEN | CONDRST) == RNGEN
+    }
+
+    // RM0468 Rev 3 §§39.7.1, 39.7.4. Clearing CONDRST completes synchronously.
+    fn read(&mut self, addr: u32) -> Result<u32, RegisterError> {
+        let value = match addr {
+            0x4802_1800 => self.cr,
+            0x4802_1804 => u32::from(self.ready()),
+            0x4802_1808 => self.data()?,
+            0x4802_1810 if self.htcr_unlocked => self.htcr,
+            0x4802_1810 => return Err(State),
+            _ => return Err(Access),
+        };
+        self.htcr_unlocked = false;
+        Ok(value)
+    }
+
+    fn write(&mut self, addr: u32, value: u32) -> Result<(), RegisterError> {
+        match addr {
+            0x4802_1800 => {
+                self.cr = masked(value, CONDRST | 0x0080_0000 | RNG_IE | RNGEN)? | 0x0080_0000
+            }
+            0x4802_1810 if value == HTCR_KEY => {
+                self.htcr_unlocked = true;
+                return Ok(());
+            }
+            0x4802_1810 if self.htcr_unlocked && self.cr & CONDRST != 0 => self.htcr = value,
+            0x4802_1810 => return Err(State),
+            _ => return Err(Access),
+        }
+        self.htcr_unlocked = false;
+        Ok(())
     }
 
     fn data(&mut self) -> Result<u32, RegisterError> {
-        if self.cr & 4 == 0 {
+        if !self.ready() {
             return Err(State);
         }
         self.state = self.state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -435,7 +483,7 @@ impl SystemBlock {
     ///
     /// Rejects DMA1/DMA2 buffers in Cortex-M7 ITCM/DTCM, unclocked D2 SRAM1, any range that
     /// touches Normal Cacheable memory while `SCB.CCR.DC == 1`, or any transfer after `CCR.DC`
-    /// was enabled without a complete 256-set × 4-way `DCISW` invalidation sweep.
+    /// was enabled without a complete 256-set × 4-way invalidation sweep.
     pub fn check_dma_coherency(
         &self,
         addr: u32,
@@ -474,9 +522,7 @@ impl SystemBlock {
     pub fn read32(&mut self, addr: u32) -> Result<u32, RegisterError> {
         Ok(match addr {
             0xe000_ed90..=0xe000_eda0 => self.mpu.read(addr)?,
-            0x4802_1800 => self.rng.cr,
-            0x4802_1804 => self.rng.cr >> 2 & 1,
-            0x4802_1808 => self.rng.data()?,
+            0x4802_1800..=0x4802_1810 => self.rng.read(addr)?,
             0x4000_8400 => self.crs.cr,
             0x4000_8404 => self.crs.cfgr,
             0x4000_8408 => 0,
@@ -492,7 +538,7 @@ impl SystemBlock {
     pub fn write32(&mut self, addr: u32, v: u32) -> Result<(), RegisterError> {
         match addr {
             0xe000_ed90..=0xe000_eda0 => self.mpu.write(addr, v)?,
-            0x4802_1800 => self.rng.cr = masked(v, 0x0080_000c)? | 0x0080_0000,
+            0x4802_1800..=0x4802_1810 => self.rng.write(addr, v)?,
             0x4000_8400 => self.crs.cr = masked(v, 0x3f6f)?,
             0x4000_8404 if v >> 28 & 3 == 3 => return Err(Configuration),
             0x4000_8404 => self.crs.cfgr = masked(v, 0xb7ff_ffff)?,

@@ -1,4 +1,5 @@
-//! RM0468 Rev 3 §§12.4.2–5, 20.5, 20.6.1–3, 20.6.18, 20.6.20 and Tables 140, 144.
+//! RM0468 Rev 3 §§12.4.2–5, 12.4.7, 20.5, 20.6.1–3, 20.6.18, 20.6.20 and Tables 140, 144.
+//! DS13313 Rev 5, pinouts and pin descriptions, identifies the bonded GPIO pins.
 
 use super::RegisterError;
 
@@ -7,6 +8,8 @@ use super::RegisterError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exti {
     routes: [u32; 4],
+    cccsr: u32,
+    csi_running: bool,
     levels: [u16; 11],
     rising: u32,
     falling: u32,
@@ -18,6 +21,8 @@ impl Default for Exti {
     fn default() -> Self {
         Self {
             routes: [0; 4],
+            cccsr: 0,
+            csi_running: false,
             levels: [0; 11],
             rising: 0,
             falling: 0,
@@ -37,6 +42,17 @@ fn valid_pin(port: u8, pin: u8) -> bool {
 }
 
 impl Exti {
+    /// Update the CSI clock input to the I/O compensation cell (RM0468 Rev 3 §11.3.11).
+    pub fn set_csi_running(&mut self, running: bool) {
+        self.csi_running = running;
+    }
+
+    /// Reset SYSCFG without resetting the EXTI trigger, pending or pin state.
+    pub fn reset_syscfg(&mut self) {
+        self.routes = [0; 4];
+        self.cccsr = 0;
+    }
+
     /// Read one implemented word. SWIER1 always reads zero.
     pub fn read32(&self, offset: u32) -> Result<u32, RegisterError> {
         Ok(match offset {
@@ -46,6 +62,8 @@ impl Exti {
             0x80 => self.mask,
             0x88 => self.pending,
             0x408 | 0x40c | 0x410 | 0x414 => self.routes[((offset - 0x408) / 4) as usize],
+            0x420 => self.cccsr | (u32::from(self.cccsr & 1 != 0 && self.csi_running) << 8),
+            0x748 => 0, // RM0468 Rev 3 §12.4.26. CPU_FREQ_BOOST disabled.
             _ => return Err(RegisterError::Access),
         })
     }
@@ -69,6 +87,8 @@ impl Exti {
                 }
                 self.routes[usize::from(first / 4)] = value;
             }
+            0x420 if value & !0x1_0103 == 0 => self.cccsr = value & 0x1_0003,
+            0x420 => return Err(RegisterError::Configuration),
             _ => return Err(RegisterError::Access),
         }
         Ok(())

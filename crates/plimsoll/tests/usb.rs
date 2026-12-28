@@ -278,34 +278,48 @@ fn ep_zero_out_tracks_the_in_packet_size() {
 
 #[test]
 fn flushing_an_active_in_tx_fifo_fails_until_snak_and_epdis_complete() {
-    let mut usb = connected();
-    // Configure Bulk IN EP1 (MPS=64, TXFIFO=1) and queue one packet with EPENA=1.
-    usb.write32(0x104, 0x0020_0040).unwrap();
-    usb.write32(0x920, (1 << 22) | (2 << 18) | (1 << 15) | 64)
+    for manual in [false, true] {
+        let mut usb = connected();
+        usb.set_manual_epdis(manual);
+        // Configure Bulk IN EP1 (MPS=64, TXFIFO=1) and queue one packet with EPENA=1.
+        usb.write32(0x104, 0x0020_0040).unwrap();
+        usb.write32(0x920, (1 << 22) | (2 << 18) | (1 << 15) | 64)
+            .unwrap();
+        usb.write32(0x930, (1 << 19) | 4).unwrap();
+        usb.write32(
+            0x920,
+            (1 << 31) | (1 << 26) | (1 << 22) | (2 << 18) | (1 << 15) | 64,
+        )
         .unwrap();
-    usb.write32(0x930, (1 << 19) | 4).unwrap();
-    usb.write32(
-        0x920,
-        (1 << 31) | (1 << 26) | (1 << 22) | (2 << 18) | (1 << 15) | 64,
-    )
-    .unwrap();
-    usb.write32(0x2000, 0xdead_beef).unwrap();
+        usb.write32(0x2000, 0xdead_beef).unwrap();
 
-    // Flushing TXFIFO 1 or all FIFOs while EP1 has EPENA=1 must fail atomically (RM0468 §62.14.5).
-    let before = usb.clone();
-    assert_eq!(usb.write32(0x10, (1 << 6) | 0x20), Err(State));
-    assert_eq!(usb.write32(0x10, (16 << 6) | 0x20), Err(State));
-    assert_eq!(usb, before);
+        // RM0468 §62.14.5. Flushing TXFIFO 1 or all FIFOs with EPENA=1 fails atomically.
+        let before = usb.clone();
+        assert_eq!(usb.write32(0x10, (1 << 6) | 0x20), Err(State));
+        assert_eq!(usb.write32(0x10, (16 << 6) | 0x20), Err(State));
+        assert_eq!(usb, before);
 
-    // Proper teardown sequence: SNAK -> INEPNE latched -> EPDIS -> TXFFLSH succeeds.
-    let ctl = usb.read32(0x920).unwrap();
-    usb.write32(0x920, ctl | (1 << 27)).unwrap();
-    assert_ne!(usb.read32(0x928).unwrap() & (1 << 6), 0); // INEPNE
-    usb.write32(0x920, ctl | (1 << 30) | (1 << 27)).unwrap();
-    assert_eq!(usb.read32(0x920).unwrap() & (1 << 31), 0); // EPENA cleared
-    assert_ne!(usb.read32(0x928).unwrap() & 2, 0); // EPDISD
-    usb.write32(0x10, (1 << 6) | 0x20).unwrap();
-    assert_eq!(usb.read32(0x938), Ok(0x20)); // TXFIFO 1 fully drained
+        // Proper teardown sequence: SNAK -> INEPNE latched -> EPDIS -> TXFFLSH succeeds.
+        let ctl = usb.read32(0x920).unwrap();
+        usb.write32(0x920, ctl | (1 << 27)).unwrap();
+        assert_ne!(usb.read32(0x928).unwrap() & (1 << 6), 0); // INEPNE
+        usb.write32(0x920, ctl | (1 << 30) | (1 << 27)).unwrap();
+        if manual {
+            let pending = usb.clone();
+            assert_ne!(usb.read32(0x920).unwrap() & (1 << 31), 0);
+            assert_eq!(usb.read32(0x928).unwrap() & 2, 0);
+            assert_eq!(usb.write32(0x10, (1 << 6) | 0x20), Err(State));
+            assert_eq!(usb.complete_epdis(2), Err(State));
+            assert_eq!(usb.complete_epdis(9), Err(Access));
+            assert_eq!(usb, pending);
+            usb.complete_epdis(1).unwrap();
+        }
+        assert_eq!(usb.complete_epdis(1), Err(State));
+        assert_eq!(usb.read32(0x920).unwrap() & (1 << 31), 0); // EPENA cleared
+        assert_ne!(usb.read32(0x928).unwrap() & 2, 0); // EPDISD
+        usb.write32(0x10, (1 << 6) | 0x20).unwrap();
+        assert_eq!(usb.read32(0x938), Ok(0x20)); // TXFIFO 1 fully drained
+    }
 }
 
 #[test]
@@ -363,4 +377,12 @@ fn bulk_endpoints_transfer_multiple_packets_and_short_out_ends_transfer_early() 
     assert_eq!((done >> 17) & 15, 3);
     assert_eq!(usb.read32(0xb28).unwrap() & 1, 1);
     assert_eq!(usb.read32(0xb20).unwrap() & (1 << 31), 0);
+}
+
+#[test]
+fn the_core_reports_dedicated_in_fifos_and_eight_non_control_in_endpoints() {
+    let mut usb = UsbOtgHs::default();
+    assert_eq!(usb.read32(0x50).map(|v| (v >> 25) & 31), Ok(0x11));
+    assert_eq!(usb.write32(0x50, 0), Err(Access));
+    assert_eq!(usb.read32(0x50), Ok(0xe3f0_0030));
 }

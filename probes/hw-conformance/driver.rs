@@ -2,13 +2,12 @@
 #![forbid(unsafe_code)]
 
 use keel_thumb_interp::{Bus, Cpu, Fault};
-use plimsoll::stm32h723::{RegisterError, Stm32h723, extra::CrcUnit};
+use plimsoll::stm32h723::{RegisterError, Stm32h723};
 use std::{env, fs};
 
 const FLASH: u32 = 0x0800_0000;
 const IMAGE: &[u8] = include_bytes!("guest.bin");
 const DTCM: u32 = 0x2000_0000;
-const CRC: u32 = 0x5802_4c00;
 const MAGIC: u32 = 0x3143_5748;
 const SIZE: usize = 2048;
 type Record = (u32, u32);
@@ -20,15 +19,7 @@ fn word(bytes: &[u8]) -> u32 {
 struct Board {
     ram: [u8; 0x8000],
     soc: Stm32h723,
-    crc: CrcUnit,
     rejected_dbtp: bool,
-}
-
-impl Board {
-    fn crc_enabled(&self) -> bool {
-        let rcc = self.soc.rcc();
-        rcc.read32(0xe0).unwrap() & !rcc.read32(0x88).unwrap() & (1 << 19) != 0
-    }
 }
 
 impl Bus for Board {
@@ -42,13 +33,10 @@ impl Bus for Board {
             }
         }
         assert_eq!(len, 4, "MMIO read at {addr:#x}");
-        let result = if (CRC..CRC + 0x400).contains(&addr) {
-            assert!(self.crc_enabled());
-            self.crc.read32(addr - CRC)
-        } else {
-            self.soc.read32(addr)
-        };
-        let value = result.unwrap_or_else(|e| panic!("read {addr:#x}: {e}"));
+        let value = self
+            .soc
+            .read32(addr)
+            .unwrap_or_else(|e| panic!("read {addr:#x}: {e}"));
         dst.copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
@@ -61,12 +49,7 @@ impl Bus for Board {
         }
         assert_eq!(src.len(), 4, "MMIO write at {addr:#x}");
         let value = word(src);
-        let result = if (CRC..CRC + 0x400).contains(&addr) {
-            assert!(self.crc_enabled());
-            self.crc.write32(addr - CRC, value)
-        } else {
-            self.soc.write32(addr, value)
-        };
+        let result = self.soc.write32(addr, value);
         // RM0468 §61.5.3. The bus reports a protected DBTP store as State.
         // Require that diagnostic once and let the guest check the actual retained value.
         if addr == 0x4000_a00c && !self.rejected_dbtp {
@@ -85,7 +68,6 @@ fn replay() -> [u8; SIZE] {
     let mut board = Board {
         ram: [0xa5; 0x8000],
         soc: Stm32h723::default(),
-        crc: CrcUnit::default(),
         rejected_dbtp: false,
     };
     let mut cpu = Cpu::new(word(&IMAGE[4..])).unwrap();
@@ -109,7 +91,7 @@ fn replay() -> [u8; SIZE] {
             assert!(soc.system.scb.dcache_enabled());
             assert!(soc.system.scb.dcache_fully_invalidated());
             assert!(!soc.system.scb.dcache_enabled_without_invalidation());
-            println!("{steps} instructions, CRC mapped separately, one protected DBTP rejection");
+            println!("{steps} instructions, one protected DBTP rejection");
             return board.ram[..SIZE].try_into().unwrap();
         }
     }

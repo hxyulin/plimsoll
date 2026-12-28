@@ -61,16 +61,16 @@ gpio = [*words(0, 24), 32, 36]
 block("GPIOA", gpio, {12: 0x64000000})
 block("GPIOB", gpio, {0: 0xFFFFFEBF, 8: 0xC0, 12: 0x100})
 block("GPIOC GPIOD GPIOE GPIOF GPIOG GPIOH", gpio, {0: 0xFFFFFFFF, 8: 0, 12: 0})
-block("DMA1 DMA2", [0, 4] + [16 + i * 24 + j for i in range(8) for j in (0, 4, 8, 12, 20)])
+block("DMA1 DMA2", [0, 4] + [16 + i * 24 + j for i in range(8) for j in (0, 4, 8, 12, 16, 20)])
 block("DMAMUX1", words(0, 60))
 block("BDMA", [0] + [8 + i * 20 + j for i in range(8) for j in (0, 4, 8, 12)])
 block("DMAMUX2", words(0, 28))
 block("USART1 USART2 USART3 USART10 UART5 UART7 UART8 UART9", [0, 4, 8, 12, 28, 36, 44])
 # §§61.5.1–13 and 61.7.1–3. SVD lists zero throughout both blocks.
 block("FDCAN1 FDCAN2 FDCAN3", [
-    0, 4, 12, 16, *words(0x18, 0x24), 64, 68, 72, *words(0x50, 0x5C), 128, 132, 136,
-    *words(0xA0, 0xD0), 0xD8, 0xE0, 0xF0,
-], {0: 0x32141218, 4: 0x87654321, 12: 0xA33, 24: 1, 28: 0x06000A03, 68: 0x707})
+    0, 4, 12, 16, *words(0x18, 0x24), 64, 68, 72, *words(0x50, 0x5C), 128, 132, 136, 0x8C,
+    0x94, 0x98, 0x9C, *words(0xA0, 0xD0), 0xD8, 0xE0, 0xF0,
+], {0: 0x32141218, 4: 0x87654321, 12: 0xA33, 24: 1, 28: 0x06000A03, 68: 0x707, 0x8C: 0x1FFFFFFF})
 block("FDCANCCU", words(0, 20), {0: 0x11141218, 4: 4, 8: 0x0203FFFF})
 block("SPI1 SPI2 SPI3", [*words(0, 20), 0x30])
 block("I2C1", [0, 4, 16, 24, 28, 36])
@@ -88,19 +88,19 @@ block("IWDG1", words(0, 16))
 block("WWDG1", words(0, 8))
 # §§8.7.2, 8.7.38, 8.7.47 and 6.8.4. Use the power-on case.
 block("RCC", [
-    0, 16, 24, 28, 32, 40, 44, 48, 56, 64, *words(0x4C, 0x58), 0x74,
-    *words(0x7C, 0x9C), *words(0xD0, 0xF4), *words(0x130, 0x154),
+    0, 16, 24, 28, 32, 40, 44, 48, 56, 64, *words(0x4C, 0x58), 0x70, 0x74,
+    *words(0x7C, 0x9C), *words(0xD0, 0xF4), 0x100, *words(0x130, 0x154), 0x160,
 ], {0: 1, 0xD0: 0xFA0000, 0x130: 0xFA0000, 0xF4: 0x10000, 0x154: 0x10000})
 block("PWR", [0, 4, 12, 24], {12: 0x46})
 block("EXTI", [0, 4, 8, 128, 136])
-block("SYSCFG", words(8, 20))
+block("SYSCFG", [*words(8, 20), 0x20, 0x348])
 adc = [0, 4, 8, 12, 20, 24, 48, 64, 0x308]
-block("ADC1", adc + [28], subblocks=["ADC12_Common"])
+block("ADC1", adc + [16, 28, 0xC0], subblocks=["ADC12_Common"])
 block("ADC3", adc, subblocks=["ADC3_Common"])
 block("RTC", [0, 4, 8, 12, 16, 28, 32, 36, 40, 64, *words(0x50, 0xCC)])
 block("DCMI", [*words(0, 16), *words(24, 40)])
 block("CRC", [0, 4, 8, 16, 20], {16: 0xFFFFFFFF})  # §21.4.4
-block("RNG", [0, 4, 8], {0: 0x800000})  # §39.7.1
+block("RNG", [0, 4, 8, 16], {0: 0x800000})  # §39.7.1
 block("CRS", [0, 4, 8])
 block("DBGMCU", [4, 0x54])
 block("FLASH", [0])

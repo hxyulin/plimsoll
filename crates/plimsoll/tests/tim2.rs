@@ -1,6 +1,6 @@
 //! RM0468 Rev 3 §§44.3.1–2 and 44.4.1, 4–6, 12–17. All offsets are port-relative.
 
-use plimsoll::stm32h723::Tim2;
+use plimsoll::stm32h723::{RegisterError, Tim2};
 
 #[test]
 fn a_software_update_resets_the_divider_but_urs_suppresses_only_its_request() {
@@ -115,7 +115,7 @@ fn an_unsupported_configuration_does_not_change_the_running_counter() {
     timer.write32(0x00, 1).unwrap();
     timer.advance_clocks(2);
     let before = timer;
-    for (offset, value) in [(0, 0x11), (0x35, 0), (0x34, 0), (0x28, 65536), (0x2c, 1)] {
+    for (offset, value) in [(0, 0x11), (0x35, 0), (0x28, 65536), (0x2c, 1)] {
         assert!(timer.write32(offset, value).is_err());
         assert_eq!(timer, before);
     }
@@ -138,4 +138,61 @@ fn four_compare_channels_latch_independent_events_across_the_full_counter_range(
     assert_eq!(timer.read32(0x10).unwrap(), 0x11);
     timer.write32(0x14, 0x0a).unwrap(); // CC1G and CC3G
     assert_eq!(timer.read32(0x10).unwrap(), 0x1b);
+}
+
+#[test]
+fn a_prescaler_halfword_latches_at_update_and_other_halfwords_fail() {
+    let mut timer = Tim2::default();
+    for offset in [0x24, 0x27, 0x29, 0x2a] {
+        assert_eq!(timer.read16(offset), Err(RegisterError::Access));
+        assert_eq!(timer.write16(offset, 5), Err(RegisterError::Access));
+    }
+    timer.write16(0x28, 4).unwrap();
+    assert_eq!(timer.read32(0x28), Ok(4));
+    assert_eq!(timer.read16(0x28), Ok(4));
+    timer.write32(0, 1).unwrap();
+    timer.advance_clocks(4);
+    assert_eq!(timer.read32(0x24), Ok(4));
+    timer.write32(0x14, 1).unwrap();
+    timer.advance_clocks(4);
+    assert_eq!(timer.read32(0x24), Ok(0));
+    timer.advance_clocks(1);
+    assert_eq!(timer.read32(0x24), Ok(1));
+}
+
+#[test]
+fn live_compare_writes_match_only_on_future_counter_edges() {
+    let mut timer = Tim2::default();
+    timer.write32(0, 1).unwrap();
+    timer.advance_clocks(10);
+    for (channel, target) in [11, 13, 10, 9].into_iter().enumerate() {
+        timer.write32(0x34 + 4 * channel as u32, target).unwrap();
+    }
+    assert_eq!(timer.read32(0x10), Ok(0));
+    timer.advance_clocks(2);
+    assert_eq!(timer.read32(0x10), Ok(2));
+    timer.advance_clocks(1);
+    assert_eq!(timer.read32(0x10), Ok(6));
+}
+
+#[test]
+fn only_a_channel_that_matched_arr_misses_its_next_match_at_zero() {
+    let mut timer = Tim2::default();
+    timer.write32(0x2c, 4).unwrap();
+    timer.write32(0x34, 4).unwrap();
+    timer.write32(0x38, 3).unwrap();
+    timer.write32(0, 1).unwrap();
+    timer.advance_clocks(4);
+    assert_eq!(timer.read32(0x10), Ok(6));
+
+    timer.write32(0x10, 0).unwrap();
+    timer.write32(0x34, 0).unwrap();
+    timer.write32(0x38, 0).unwrap();
+    timer.advance_clocks(0);
+    timer.advance_clocks(1);
+    assert_eq!(timer.read32(0x10), Ok(0x1d));
+
+    timer.write32(0x10, 0).unwrap();
+    timer.advance_clocks(5);
+    assert_eq!(timer.read32(0x10), Ok(0x1f));
 }

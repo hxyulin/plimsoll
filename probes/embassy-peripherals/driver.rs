@@ -58,8 +58,6 @@ struct Board<'a> {
     soc: Stm32h723<Target>,
     marker: Option<u32>,
     writes: Vec<(u32, u32)>,
-    raw_spi: bool,
-    adcallin: u32,
     polls: usize,
     irqs: Vec<u16>,
     in_status_reads: usize,
@@ -79,26 +77,10 @@ impl Bus for Board<'_> {
             let value = match dst.len() {
                 1 => self.soc.read8(addr).map(u32::from),
                 2 => self.soc.read16(addr).map(u32::from),
-                // Zero-only fixture. No other unmapped register may read as zero.
-                4 if matches!(
-                    addr,
-                    0x5802_4500 // RCC_AHB1LPENR
-                    | 0x4004_0050 // GHWCFG4, unused for the internal FS PHY
-                    | 0x5802_4470 // RCC_BDCR, LSE and RTC off
-                    | 0x5800_0748 // SYSCFG_UR18
-                    | 0x4002_20c0 // ADC_DIFSEL
-                    | 0x4002_2010 // ADC_CFGR2
-                ) =>
-                {
-                    assert_eq!(self.soc.read32(addr), Err(RegisterError::Access));
-                    Ok(0)
-                }
                 4 if addr == SPI + 0x14 => {
                     self.soc.advance_us(8);
                     self.soc.read32(addr)
                 }
-                4 if addr == SPI && !self.raw_spi => self.soc.read32(addr).map(|v| v & !0x1000),
-                4 if addr == ADC + 8 => self.soc.read32(addr).map(|v| v | self.adcallin),
                 4 => self.soc.read32(addr),
                 _ => return Err(Fault::Read(addr)),
             }
@@ -132,29 +114,6 @@ impl Bus for Board<'_> {
         match src.len() {
             1 => self.soc.write8(addr, value as u8),
             2 => self.soc.write16(addr, value as u16),
-            4 if matches!(addr, 0x5802_4470 | 0x5802_4500 | 0x4002_20c0 | 0x4002_2010)
-                && value == 0 =>
-            {
-                assert_eq!(self.soc.write32(addr, value), Err(RegisterError::Access));
-                Ok(())
-            }
-            4 if addr == ADC + 8 => {
-                // Preserve the guest's linearity request without modeling calibration factors.
-                self.adcallin = value & (1 << 16);
-                if self.adcallin != 0 {
-                    assert_eq!(
-                        self.soc.write32(addr, value),
-                        Err(RegisterError::Configuration)
-                    );
-                }
-                self.soc.write32(addr, value & !(1 << 16))
-            }
-            // The model tests SSI low without considering active-high SSIOP.
-            4 if addr == SPI && !self.raw_spi => {
-                assert_eq!(value & 0x1000, 0);
-                assert_eq!(self.reg(SPI + 12) & 0x1400_0000, 0x1400_0000);
-                self.soc.write32(addr, value | 0x1000)
-            }
             // Require the strict diagnostic before continuing with selected bits ignored.
             4 if addr == SPI + 0x18 && value == u32::MAX => {
                 assert_eq!(
@@ -208,8 +167,6 @@ impl<'a> Board<'a> {
             soc: Stm32h723::with_peers(0, Target::default(), [|x| !x; 3]),
             marker: None,
             writes: Vec::new(),
-            raw_spi: false,
-            adcallin: 0,
             polls: 0,
             irqs: Vec::new(),
             in_status_reads: 0,
@@ -298,18 +255,10 @@ impl<'a> Board<'a> {
 #[test]
 fn spi_reports_mode_fault_and_keeps_overrun_after_a_long_write() {
     for flash in IMAGES {
-        let (mut b, mut cpu) = Board::boot(flash, 0);
-        // Keep the actual CR1/CFG2 pair for the first boot, including the fault.
-        b.raw_spi = true;
-        b.until(&mut cpu, 2);
-        assert!(b.writes.contains(&(SPI + 12, 0xb440_0000)));
-        assert_eq!(b.writes.last(), Some(&(SPI, 1)));
-        assert_eq!(b.reg(SPI + 12), 0xb400_0000);
-        assert_eq!(b.reg(SPI + 0x14) & 0x200, 0x200);
-        assert!(b.writes.contains(&(SPI + 0x18, u32::MAX)));
         for (case, simplex) in [(0, false), (1, false), (2, false), (3, false), (3, true)] {
             let (mut b, mut cpu) = Board::boot(flash, case);
             b.until(&mut cpu, 2);
+            assert!(b.writes.contains(&(SPI + 0x18, u32::MAX)));
             assert_eq!(b.reg(SPI + 12), 0xb440_0000);
             assert_eq!(b.reg(SPI + 8), 0x5007_0007);
             assert!(b.soc.gpio.is_routed(0, 5, 5));
@@ -321,8 +270,9 @@ fn spi_reports_mode_fault_and_keeps_overrun_after_a_long_write() {
                 b.soc.write32(SPI + 12, 0xb442_0000).unwrap();
             }
             if case == 1 {
+                // CFG2 has SSIOP=1 (active-high SS) and SSM=1; asserting SSI=1 triggers MODF.
                 b.wait_for(&mut cpu, |b| b.writes.last() == Some(&(SPI, 0x201)));
-                b.soc.write32(SPI, 1).unwrap();
+                b.soc.write32(SPI, 0x1001).unwrap();
                 assert_eq!(b.reg(SPI + 0x14) & 0x200, 0x200);
             }
             if case == 2 {

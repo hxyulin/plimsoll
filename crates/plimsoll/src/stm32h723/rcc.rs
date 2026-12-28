@@ -12,6 +12,16 @@ const HSIDIV: u32 = 0x18;
 const HSEBYP: u32 = 1 << 18;
 const RTCAPBEN: u32 = 1 << 16;
 const DBP: u32 = 1 << 8;
+const LSEON: u32 = 1;
+const LSERDY: u32 = 1 << 1;
+const LSEBYP: u32 = 1 << 2;
+const LSECSSON: u32 = 1 << 5;
+const LSECSSD: u32 = 1 << 6;
+const RTCSEL: u32 = 3 << 8;
+const RTCEN: u32 = 1 << 15;
+const BDRST: u32 = 1 << 16;
+// RM0468 Rev 3 §8.7.49, Table 72. The reset value enables every implemented gate.
+const AHB1LPEN: u32 = 0x0603_8023;
 
 // In register order, AHB3, AHB1, AHB2, AHB4, APB3, APB1L, APB1H, APB2, APB4.
 // Exclude CPU reset and crypto blocks absent on STM32H723.
@@ -68,9 +78,11 @@ pub struct Rcc {
     pll_config: u32,
     dividers: [u32; 3],
     kernel: [u32; 4],
+    bdcr: u32,
     csr: u32,
     reset: [u32; 9],
     enable: [u32; 9],
+    ahb1lpenr: u32,
     rsr: u32,
     pwr_cr1: u32,
     pwr_cr3: u32,
@@ -92,9 +104,11 @@ impl Rcc {
             pll_config: 0x01ff_0000,
             dividers: [0x0101_0280; 3],
             kernel: [0; 4],
+            bdcr: 0,
             csr: 0,
             reset: [0; 9],
             enable,
+            ahb1lpenr: AHB1LPEN,
             rsr: 0x00fa_0000,
             pwr_cr1: 0xf000_c000,
             pwr_cr3: 0x46,
@@ -114,6 +128,9 @@ impl Rcc {
         let enabled = self.cr & (PLLS | HSE | HSI48 | CSI | HSI);
         let ready = ((enabled & (PLLS | HSE | HSI48 | CSI)) << 1) | ((enabled & HSI) << 2);
         self.cr = (self.cr & !0x2a02_2104) | ready;
+        if self.bdcr & LSEON != 0 {
+            self.bdcr |= LSERDY;
+        }
         if self.pwr_cr3 & 7 == 2 {
             self.d3cr |= 0x2000;
         }
@@ -229,7 +246,7 @@ impl Rcc {
         Ok(())
     }
 
-    /// Restore system defaults and accumulate reset flags. CR3 survives system reset.
+    /// Restore system defaults and accumulate reset flags. CR3 and BDCR survive system reset.
     pub fn warm_reset(&mut self, cause: ResetCause) {
         let flags = match cause {
             ResetCause::Pin => 0,
@@ -241,9 +258,20 @@ impl Rcc {
         *self = Self {
             rsr: self.rsr | 0x0042_0000 | flags,
             pwr_cr3: self.pwr_cr3,
+            bdcr: self.bdcr,
             d3cr: 0x4000 | (self.d3cr & 0x2000),
             ..Self::new(self.hse_hz)
         };
+    }
+
+    /// Backup-domain control and ready flags, including the asserted BDRST level.
+    pub fn bdcr(&self) -> u32 {
+        self.bdcr
+    }
+
+    /// Whether the CSI clock has reached readiness.
+    pub fn csi_running(&self) -> bool {
+        self.cr & (CSI << 1) != 0
     }
 
     pub(super) fn rtc_clock_enabled(&self) -> bool {
@@ -258,7 +286,7 @@ impl Rcc {
         if !offset.is_multiple_of(4) {
             return Err(RegisterError::Access);
         }
-        Ok(if (0x130..=0x154).contains(&offset) {
+        Ok(if (0x130..=0x154).contains(&offset) || offset == 0x160 {
             offset - 0x60
         } else {
             offset
@@ -276,10 +304,12 @@ impl Rcc {
             0x2c => self.pll_config,
             0x30 | 0x38 | 0x40 => self.dividers[((offset - 0x30) / 8) as usize],
             0x4c..=0x58 => self.kernel[((offset - 0x4c) / 4) as usize],
+            0x70 => self.bdcr,
             0x74 => self.csr,
             0x7c..=0x9c => self.reset[((offset - 0x7c) / 4) as usize],
             0xd0 => self.rsr,
             0xd4..=0xf4 => self.enable[((offset - 0xd4) / 4) as usize],
+            0x100 => self.ahb1lpenr,
             0x400 => self.pwr_cr1,
             0x404 | 0x418 => self.d3cr,
             0x40c => self.pwr_cr3,
@@ -287,12 +317,12 @@ impl Rcc {
         })
     }
 
-    /// Read a halfword of PWR, RCC_CSR or either RCC_RSR alias.
+    /// Read a halfword of PWR, RCC_BDCR, RCC_CSR or either RCC_RSR alias.
     pub fn read16(&self, offset: u32) -> Result<u16, RegisterError> {
         if offset & 1 != 0
             || !matches!(
                 offset & !2,
-                0x74 | 0xd0 | 0x130 | 0x400 | 0x404 | 0x40c | 0x418
+                0x70 | 0x74 | 0xd0 | 0x130 | 0x400 | 0x404 | 0x40c | 0x418
             )
         {
             return Err(RegisterError::Access);
@@ -371,6 +401,7 @@ impl Rcc {
                 kernel_selection(i, value)?;
                 self.kernel[i] = value;
             }
+            0x70 => self.backup_control(value)?,
             0x74 => {
                 check(value, 3)?;
                 self.csr = (value & 1) * 3;
@@ -391,6 +422,10 @@ impl Rcc {
                 check(value, ENABLE_MASKS[i])?;
                 self.enable[i] = value;
             }
+            0x100 => {
+                check(value, AHB1LPEN)?;
+                self.ahb1lpenr = value;
+            }
             0x400 => {
                 check(value, 0xf007_c3f1)?;
                 if !matches!(value >> 28, 0 | 15) || value & 0xc000 == 0 {
@@ -409,6 +444,30 @@ impl Rcc {
             }
             _ => return Err(RegisterError::Access),
         }
+        Ok(())
+    }
+
+    // RM0468 Rev 3 §§8.4.6, 8.7.25. LSE startup follows the oscillator-ready policy.
+    fn backup_control(&mut self, value: u32) -> Result<(), RegisterError> {
+        check(value, BDRST | RTCEN | RTCSEL | 0x7f)?;
+        if !self.backup_writable() {
+            return Err(RegisterError::State);
+        }
+        if value & BDRST != 0 {
+            self.bdcr = BDRST;
+            return Ok(());
+        }
+        let old = self.bdcr;
+        if (old & RTCSEL != 0 && (old ^ value) & RTCSEL != 0)
+            || (old & (LSEON | LSERDY) != 0 && (old ^ value) & LSEBYP != 0)
+            || (old & LSECSSON != 0 && value & (LSEON | LSECSSON) != LSEON | LSECSSON)
+            || (value & LSECSSON != 0
+                && (old & (LSEON | LSERDY) != LSEON | LSERDY || old & RTCSEL == 0))
+        {
+            return Err(RegisterError::State);
+        }
+        let ready = value & LSEON != 0 && (!self.manual_ready || old & LSERDY != 0);
+        self.bdcr = (value & !(LSECSSD | LSERDY)) | (u32::from(ready) * LSERDY);
         Ok(())
     }
 

@@ -60,13 +60,14 @@ fn expected<'a>(name: &str, section: &'a str) -> Registers<'a> {
             // §11.4.5 leaves IDR unspecified. Sample undriven debug pins with reset pulls.
             ("GPIOA", 16) => Ok(0xa000),
             ("GPIOB", 16) => Ok(16),
-            ("DCMI", 40) | ("RNG", 8) | ("I2C1", 36) => Err(State),
+            ("DCMI", 40) | ("RNG", 8 | 16) | ("I2C1", 36) => Err(State),
             _ => Ok(reset),
         };
         assert!(regs.insert(off, (reg, value)).is_none());
     }
     if name == "USB_OTG_HS" {
-        // RM0468 §§62.14.19, 54–62. SVD omits EP8 and misplaces several EP6/7 registers.
+        // RM0468 §§62.14.18–19, 54–62. SVD omits GHWCFG4 and EP8 and misplaces EP6/7.
+        regs.insert(0x50, ("OTG_HS_GHWCFG4", Ok(0xe3f0_0030)));
         for i in 0..=8 {
             let stride = 32 * i;
             if i > 0 {
@@ -92,7 +93,11 @@ fn check_other_models(name: &str, off: u32, value: Read) {
     let addr = base(name) + off;
     let check = |result: Read| assert_eq!(result, value, "{name} at {addr:#x}");
     match name {
-        "DMA1" | "DMAMUX1" | "FDCAN1" | "USART3" | "UART5" if name != "DMAMUX1" || off < 32 => {
+        "DMA1" | "DMAMUX1" | "FDCAN1" | "USART3" | "UART5"
+            if (name != "DMAMUX1" || off < 32)
+                && (name != "DMA1" || off < 0x10 || (off - 0x10) % 24 != 16)
+                && (name != "FDCAN1" || !matches!(off, 0x8c | 0x94 | 0x98 | 0x9c)) =>
+        {
             check(word(|b| Interrupts::default().read(addr, b)));
             if name == "DMA1" || name == "DMAMUX1" {
                 check(word(|b| Dma1::default().read(addr, b)));
@@ -135,7 +140,7 @@ fn every_modeled_register_matches_the_reference_at_reset() {
             let start = hex(addr);
             assert_eq!(base(name), start, "{name} metapac vs SVD");
             let mut bus = Stm32h723::default();
-            let mapped = !matches!(name, "WWDG1" | "ADC3" | "DCMI" | "CRC" | "BDMA" | "DMAMUX2");
+            let mapped = !matches!(name, "WWDG1" | "ADC3" | "DCMI" | "BDMA" | "DMAMUX2");
             if mapped {
                 let check = match name {
                     "RTC" => 0x50,
@@ -188,7 +193,7 @@ fn every_modeled_register_matches_the_reference_at_reset() {
             }
         }
     }
-    assert_eq!((blocks, count), (52, 728));
+    assert_eq!((blocks, count), (52, 765));
     println!("{blocks} peripheral bases, {count} register and data offsets");
 }
 
@@ -210,7 +215,13 @@ fn core_readbacks_match_the_h723_configuration() {
         assert_eq!(soc.read32(addr), expected);
     }
     // RETTOBASE reads high until nested. AIRCR reads back VECTKEYSTAT.
-    let mut nvic = vec![(0xd04, 0x800), (0xd0c, 0xfa05_0000), (0xd20, 0)];
+    let mut nvic = vec![
+        (0xd04, 0x800),
+        (0xd0c, 0xfa05_0000),
+        (0xd18, 0),
+        (0xd1c, 0),
+        (0xd20, 0),
+    ];
     for first in [0x100, 0x180, 0x200, 0x280, 0x300] {
         nvic.extend((0..6).map(|i| (first + 4 * i, 0)));
     }
@@ -218,7 +229,9 @@ fn core_readbacks_match_the_h723_configuration() {
     for (off, reset) in nvic {
         let addr = 0xe000_e000 + off;
         assert_eq!(word(|b| Nvic::default().read(addr, b)), Ok(reset));
-        assert_eq!(word(|b| replay.read(addr, b)), Ok(reset));
+        if !matches!(off, 0xd18 | 0xd1c) {
+            assert_eq!(word(|b| replay.read(addr, b)), Ok(reset));
+        }
         assert_eq!(soc.read32(addr), Ok(reset));
     }
     assert_eq!(word(|b| replay.read(0xe000_ed08, b)), Ok(0));
@@ -243,6 +256,9 @@ fn core_readbacks_match_the_h723_configuration() {
         (0xf5c, 0),
         (0xf60, 0),
         (0xf68, 0),
+        (0xf6c, 0),
+        (0xf70, 0),
+        (0xf74, 0),
     ] {
         let addr = 0xe000_e000 + off;
         assert_eq!(SystemBlock::default().read32(addr), Ok(reset), "{addr:#x}");

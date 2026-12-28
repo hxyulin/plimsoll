@@ -9,8 +9,9 @@ to attach an I2C target and three SPI exchange functions in SPI1, SPI2, SPI3 ord
 
 Use `read32` and `write32` for aligned words. The 8-bit and 16-bit methods support GPIO,
 DMAMUX, serial data and NVIC lanes where implemented. Byte transfers also reach SPI,
-I2C and OCTOSPI data ports. Halfwords reach PWM timers, IWDG, ADC1_DR reads and
-selected RCC/PWR registers. Unsupported directions and widths return `RegisterError`.
+I2C and OCTOSPI data ports. Halfwords reach `TIM2`, PWM timers, `CRC` data writes, IWDG, ADC1_DR reads and
+selected RCC/PWR registers. `read64` and `write64` reach shared FDCAN message RAM.
+Unsupported directions and widths return `RegisterError`.
 A failed transaction leaves state intact. A DMA transfer error is a successful grant
 with a hardware error flag.
 
@@ -29,9 +30,11 @@ the enable delay in §8.5.10. It excludes clock startup delays and low-power mod
   explicitly. Split intervals at each required observation or service boundary.
   Large steps can combine multiple timer events into one pending interrupt.
 - Bus transactions and event methods update the NVIC. After changing a model directly,
-  call `refresh_interrupts` or `select(primask)`. Use `nvic.accept` and `nvic.complete`
-  at handler boundaries. Clearing a peripheral flag deasserts its line. The NVIC retains
-  already pending requests per [PM0253 Rev 6][pm] §§4.2–4.
+  call `refresh_interrupts`, `select(primask)` or `select_masked(primask, faultmask, basepri)`.
+  Use `nvic.accept`, `nvic.accept_masked`, `nvic.complete` and `nvic.tail_chain` at handler
+  boundaries. Clearing a peripheral flag deasserts its line. The NVIC retains already pending
+  requests per [PM0253 Rev 6][pm] §§4.2–4. `SHPR1`–`SHPR3` and full `ICSR` (`VECTACTIVE`,
+  `RETTOBASE`, `VECTPENDING`, `ISRPENDING`) are mapped on the bus.
 - `advance_lsi_cycles` drives IWDG independently. A debug halt and DBGMCU_APB4FZ1 bit 18
   together freeze it. Underflow and keyed AIRCR.SYSRESETREQ invoke `warm_reset`.
   RTC backup words, debug configuration, external GPIO drives and attached peers survive.
@@ -88,11 +91,13 @@ ID must be unique. The serial endpoints require TRBUFF per [ES0491 Rev 9][errata
 Service each event before advancing the next period when preload timing matters.
 Other endpoints can supply explicit `dma.receive` or `dma.transmit` grants.
 
-Only fixed peripheral addresses, matching byte or halfword widths and single direct
-beats are supported. MINC advances by the width. A normal completion clears EN.
-Circular completion reloads the count and working pointer. For odd counts the model
-assumes HTIF after floor(N/2) transfers, with no HTIF for a single beat.
-DMA has no outstanding reads or writes between grants. There is no cache simulation.
+DMA1/DMA2 support 8-, 16- and 32-bit transfers (`PSIZE`/`MSIZE`), peripheral increment
+(`PINC`), double-buffer mode (`DBM`, `M1AR`, `CT`), memory-to-memory streams (`DIR = 10`,
+serviced by `pump_m2m` and `pump_dma`), 16-byte FIFO packing/unpacking (`FCR.DMDIS`, `FTH`,
+`FS`, `FEIF`) with burst validation, and generic `receive_beat`/`transmit_beat` helpers for
+SPI1–3 and ADC1 request IDs. For odd counts the model assumes HTIF after floor(N/2) transfers,
+with no HTIF for a single beat. Use [DataCache](dcache.md) alongside `DmaMemory` when testing
+L1 D-cache coherency and dirty-line eviction.
 
 Implement `DmaMemory` for the board mapping. Each callback sees an absolute address
 and a one- or two-byte slice. Return false without changing memory on a failed access.
@@ -112,16 +117,15 @@ All three controllers address the same 10 KiB at 0x4000AC00 through 0x4000D3FF.
 RAM starts zeroed by assumption. Layout overlaps are visible to filters, receive
 writes and pending transmissions. Bounds are checked at element access.
 
-Use bus numbers 1–3. Supply nominal samples through `can_bits` and a peer frame
-or `None` through `arbitrate`. A lower standard ID wins. The FIFO offers its head.
-Queue mode offers the lowest ID, breaking ties by slot. Equal peer IDs are rejected.
-The winner is assumed acknowledged. A losing controller retains its request.
-Standard filters and GFC can select either blocking RX FIFO or reject an arrival.
-Classic and FD data frames use exact DLC sizes. The single-controller
-[frame contract](fdcan.md) also describes error counters and timestamp inputs.
-Supply explicit `fdcan.tx_bit_error` attempts for bus-off. After INIT clears,
-129 groups of 11 recessive samples and one more bit permit a retry.
-The model excludes extended IDs, remote frames, dedicated buffers and mixed modes.
+Use bus numbers 1–3. Supply nominal samples through `can_bits`, a single-controller peer
+through `arbitrate` / `arbitrate_wire`, or arbitrate across N simulated boards with `CanBus`.
+Standard (11-bit) and extended (29-bit, `XIDFC`/`XIDAM`/`GFC.ANFE`) frames follow ISO 11898-1
+arbitration ordering (lower 11-bit base wins; standard beats extended on equal base ID).
+Dedicated TX buffers (`TXBC.NDTB`) and dedicated RX buffers (`RXBC`, `NDAT1`/`NDAT2`,
+`IR.DRX`) work alongside FIFO/Queue mode. `DBTP.TDC` and aligned 64-bit message RAM transfers
+are supported. `tx_ack_error` increments `ECR.TEC` to the Error-Passive ceiling (128) without
+driving Bus-Off, while `tx_bit_error` drives Bus-Off past 255. After INIT clears, 129 groups of
+11 recessive samples and one more bit permit a retry.
 See RM0468 §§61.4.1–3, 61.4.18–21, 61.5 and 61.7 and ES0491 §2.22.
 
 ## Startup and core registers
@@ -133,15 +137,15 @@ See RM0468 §§61.4.1–3, 61.4.18–21, 61.5 and 61.7 and ES0491 §2.22.
   ITCM/DTCM reachability, D2 SRAM1 clocking, full 256×4 `DCISW` L1 D-cache invalidation
   before `CCR.DC`, and cacheability (`CacheHazard`). The part has 16 regions
   ([DS13313 Rev 5][ds] §3.2). See [PM0253 Rev 6][pm] §§4.5–6 and Tables 91–93.
-- SCB records CPACR, CCR, SHCSR, AIRCR grouping, cache selection, the 256×4 `DCISW`
-  invalidation bitmap, and the last cache maintenance operation. Fault address latches
-  and write-one-to-clear status are externally stimulated. CCSIDR uses the 32 KiB
-  encodings from PM0253 Table 81. See §§4.3, 4.5, 4.7–8. No FPU execution, cache line
-  eviction, or automatic fault escalation handler runs.
-- RNG has a seedable deterministic sequence, immediate readiness with RNGEN and
-  no entropy or health checks. CRS stores HSI48 trim settings. OCTOSPIM records
-  port configuration. FLASH_ACR stores latency and WRHIGHFREQ. Timing and physical
-  calibration are excluded. See RM0468 §§4.9.1, 9.8, 26.5 and 39.7.
+- SCB records CPACR, CCR, SHCSR, AIRCR grouping, cache selection, the 256×4 `DCISW`/`DCCISW`
+  invalidation bitmap, and the last maintenance write across `ICIALLU`, `DCIMVAC`, `DCISW`,
+  `DCCMVAC`, `DCCSW`, `DCCIMVAC` and `DCCISW`. Attach [DataCache](dcache.md) to simulate real
+  32 KiB 4-way cache lines and dirty write-back against DMA backing RAM. Fault address latches
+  and write-one-to-clear status are externally stimulated. CCSIDR uses the 32 KiB encodings
+  from PM0253 Table 81. See §§4.3, 4.5, 4.7–8.
+- `CRC` (`0x5802_4c00`, AHB4ENR bit 19), `SYSCFG_CCCSR`/`UR18`, `RCC_BDCR`/`AHB1LPENR`,
+  `RNG` (`CONDRST` + keyed `HTCR`), `CRS`, `OCTOSPIM` and `FLASH_ACR` are mapped directly on
+  the bus. See RM0468 §§4.9.1, 8.7, 9.8, 12.4, 21.4, 26.5 and 39.7.
 
 ## Verification
 

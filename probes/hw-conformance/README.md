@@ -117,10 +117,10 @@ disabled. USB clock gates stay open across reset so the core can complete it. Th
 that state on both sides of reset. It excludes gated reset, USB enumeration and packet traffic.
 The guest waits at least 25 ms after each FDMOD write (§62.14.4).
 
-The SoC bus leaves CRC separate. The adapter routes its window to `extra::CrcUnit` and checks
-the RCC enable and reset latches. The first DBTP store with CCE clear must return
-`RegisterError::State` in Plimsoll. The adapter accepts only that specific rejection and the
-guest records the unchanged register. No other unsupported access is ignored.
+The SoC bus maps `CRC` directly at `0x5802_4c00` under `AHB4ENR` bit 19. The first DBTP store
+with CCE clear must return `RegisterError::State` in Plimsoll. The adapter accepts only that
+specific rejection and the guest records the unchanged register. No other unsupported access is
+ignored.
 
 [rm]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf
 [pm]: https://www.st.com/resource/en/programming_manual/DM00237416.pdf

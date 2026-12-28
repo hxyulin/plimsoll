@@ -114,7 +114,8 @@ impl PwmTimer {
         (self.ccmr[i / 2] >> (8 * (i % 2))) & 0xff
     }
 
-    /// Read the waveform for a one-based channel. Reject absent channels.
+    /// Inspect the active waveform and output gate for a one-based channel.
+    /// Callers routing alternate-function pads use the instantaneous level only while enabled.
     pub fn channel_output(&self, channel: u8) -> Result<PwmOutput, RegisterError> {
         if !(1..=self.kind.channels() as u8).contains(&channel) {
             return Err(RegisterError::Configuration);
@@ -225,7 +226,14 @@ impl PwmTimer {
             }
             0x14 => 1,
             0x18 => 0x7878,
-            0x1c if !short => 0x7878,
+            // RM0468 Rev 3 §45.4: TIM12 has no channels 3/4. Allow clearing this slot.
+            0x1c => {
+                if short {
+                    0
+                } else {
+                    0x7878
+                }
+            }
             0x20 => {
                 if short {
                     0x33

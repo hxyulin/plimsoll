@@ -308,3 +308,60 @@ fn i2c1_routes_events_to_irq_31_and_errors_to_irq_32() {
     assert_eq!(soc.read32(0xe000_e200), Ok(1 << 31));
     assert_eq!(soc.read32(0xe000_e204), Ok(0));
 }
+
+#[test]
+fn soc_wires_crc_syscfg_csi_bdrst_tim2_halfword_basepri_and_fdcan_read64() {
+    let mut soc = Stm32h723::new(0);
+
+    // CRC at 0x5802_4c00 is gated by AHB4ENR bit 19 and reset by AHB4RSTR bit 19.
+    assert_eq!(soc.read32(0x5802_4c14), Err(RegisterError::State));
+    soc.write32(0x5802_44e0, 1 << 19).unwrap();
+    assert_eq!(soc.read32(0x5802_4c14), Ok(0x04c1_1db7));
+    soc.write32(0x5802_4c04, 0x5a).unwrap();
+    soc.write32(0x5802_4488, 1 << 19).unwrap();
+    soc.write32(0x5802_4488, 0).unwrap();
+    assert_eq!(soc.read32(0x5802_4c04), Ok(0));
+
+    // SYSCFG_CCCSR.READY tracks RCC.CR.CSION and SYSCFG_UR18 reads 0.
+    soc.write32(0x5802_44f4, 0x1_0002).unwrap();
+    assert_eq!(soc.read32(0x5800_0748), Ok(0));
+    soc.write32(0x5800_0420, 1).unwrap();
+    assert_eq!(soc.read32(0x5800_0420).unwrap() & (1 << 8), 0);
+    soc.write32(0x5802_4400, 1 | (1 << 7)).unwrap(); // HSION | CSION
+    assert_ne!(soc.read32(0x5800_0420).unwrap() & (1 << 8), 0);
+    soc.write32(0x5802_449c, 2).unwrap(); // SYSCFGRST
+    soc.write32(0x5802_449c, 0).unwrap();
+    assert_eq!(soc.read32(0x5800_0420), Ok(0));
+
+    // RCC_BDCR.BDRST clears RTC backup words when DBP=1.
+    let pwr_cr1 = soc.read32(0x5802_4800).unwrap();
+    soc.write32(0x5802_4800, pwr_cr1 | (1 << 8)).unwrap(); // PWR_CR1.DBP
+    soc.write32(0x5800_4050, 0xdead_beef).unwrap();
+    assert_eq!(soc.read32(0x5800_4050), Ok(0xdead_beef));
+    soc.write32(0x5802_4470, 1 << 16).unwrap(); // BDRST
+    soc.write32(0x5802_4470, 0).unwrap();
+    assert_eq!(soc.read32(0x5800_4050), Ok(0));
+
+    // TIM2 halfword PSC access and PWM output inspection.
+    soc.write32(0x5802_44e8, 1 | (1 << 1)).unwrap(); // TIM2EN | TIM3EN
+    soc.write16(0x4000_0028, 127).unwrap();
+    assert_eq!(soc.read16(0x4000_0028), Ok(127));
+    assert!(!soc.pwm_output(0x4000_0400, 1).unwrap().enabled);
+
+    // NVIC SHPR1/SHPR2 + BASEPRI masking via select_masked.
+    soc.write32(0xe000_ed18, 0x0040_2010).unwrap();
+    assert_eq!(soc.read32(0xe000_ed18), Ok(0x0040_2010));
+    soc.write8(0xe000_e406, 0x40).unwrap(); // IRQ 6 priority 0x40
+    soc.write32(0xe000_e100, 1 << 6).unwrap();
+    soc.nvic.pend(Exception::External(6)).unwrap();
+    assert_eq!(soc.select_masked(false, false, 0x40), None);
+    assert_eq!(
+        soc.select_masked(false, false, 0x50),
+        Some(Exception::External(6))
+    );
+
+    // FDCAN message RAM 64-bit access.
+    soc.write32(0x5802_44ec, 1 << 8).unwrap(); // FDCANEN
+    soc.write64(0x4000_ac00, 0x1122_3344_5566_7788).unwrap();
+    assert_eq!(soc.read64(0x4000_ac00), Ok(0x1122_3344_5566_7788));
+}

@@ -19,11 +19,13 @@ fn startup_requires_regulator_power_and_disable_is_a_command() {
         (4, 0),
         (8, 0x2000_0000),
         (12, 0x8000_0000),
+        (0x10, 0),
         (0x14, 0),
         (0x18, 0),
         (0x1c, 0),
         (0x30, 0),
         (0x40, 0),
+        (0xc0, 0),
         (0x308, 0),
     ] {
         assert_eq!(a.read32(offset), Ok(value));
@@ -128,4 +130,27 @@ fn invalid_and_busy_writes_leave_inputs_flags_and_sequence_unchanged() {
         assert_eq!(a.write32(offset, value), Err(RegisterError::State));
         assert_eq!(a, busy);
     }
+}
+
+#[test]
+fn linear_calibration_completes_without_enabling_oversampling_or_differential_inputs() {
+    let mut a = Adc1::default();
+    a.write32(0x10, 0).unwrap();
+    a.write32(0xc0, 0).unwrap();
+    a.write32(8, 0x1001_0000).unwrap();
+    a.write32(8, 0x9001_0000).unwrap();
+    assert_eq!(a.read32(8), Ok(0x1001_0000));
+
+    let saved = a;
+    for (offset, value) in [(0x10, 1), (0xc0, 2), (8, 0xd001_0000)] {
+        assert_eq!(a.write32(offset, value), Err(RegisterError::Configuration));
+        assert_eq!(a, saved);
+    }
+    a.write32(8, 0x1001_0001).unwrap();
+    a.write32(0x10, 0).unwrap();
+    assert_eq!(a.write32(0xc0, 0), Err(RegisterError::State));
+    a.write32(0x1c, 1).unwrap();
+    a.write32(8, 0x1001_0005).unwrap();
+    assert_eq!(a.write32(0x10, 0), Err(RegisterError::State));
+    assert_eq!(a.read32(8), Ok(0x1001_0005));
 }

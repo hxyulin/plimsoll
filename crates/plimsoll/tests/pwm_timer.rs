@@ -15,6 +15,13 @@ fn widths_registers_and_output_gates_depend_on_the_timer() {
         for offset in [0x1c, 0x3c, 0x40] {
             assert_eq!(t.read32(offset).is_ok(), kind != Tim12);
         }
+        if kind == Tim12 {
+            let saved = t;
+            assert_eq!(t.write32(0x1c, 0), Ok(()));
+            assert_eq!(t.write16(0x1c, 0), Ok(()));
+            assert_eq!(t.write32(0x1c, 0x60), Err(RegisterError::Configuration));
+            assert_eq!(t, saved);
+        }
         assert!(t.channel_output(0).is_err());
         assert_eq!(t.channel_output(3).is_ok(), kind != Tim12);
         t.write16(0x18, 0x6000).unwrap();
@@ -49,14 +56,7 @@ fn widths_registers_and_output_gates_depend_on_the_timer() {
             assert_eq!(t.write32(0x44, 0x8000), Err(RegisterError::Access));
         }
         if kind == Tim12 {
-            for (offset, value) in [
-                (4, 8),
-                (12, 8),
-                (12, 256),
-                (0x1c, 0),
-                (0x20, 256),
-                (0x3c, 0),
-            ] {
+            for (offset, value) in [(4, 8), (12, 8), (12, 256), (0x20, 256), (0x3c, 0)] {
                 assert!(t.write32(offset, value).is_err());
             }
         }

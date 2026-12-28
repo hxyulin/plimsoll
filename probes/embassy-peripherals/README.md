@@ -23,15 +23,12 @@ embassy-usb-synopsys-otg 0.3.3. The guest calls the drivers directly.
   ([RM0468 Rev 3][rm] §55.11.7). The host requires a configuration error and retries
   only bits 11–3. No hardware effect from the reserved bits is assumed.
 - Embassy programs CFG2 = 0xb4400000 with active-high SSIOP, SSM and MASTER, then
-  CR1 = 1 with SSI low. The [model](../../docs/serial-buses.md) raises MODF and clears
-  SPE and MASTER. Its fault test always treats low SSI as active. The [manual][ss]
-  describes low internal SS in the mode fault rule and selectable polarity in CFG2
-  (§§55.4, 55.11.1, 55.11.4). This is a polarity assumption to check on hardware.
-  Subsequent boots treat low SSI as inactive for this configuration only. The adapter
-  presents high SSI to the model and preserves low readback for the guest.
+  CR1 = 1 with SSI low. With SSIOP polarity modeled (RM0468 §§55.4, 55.11.1, 55.11.4),
+  low SSI is inactive and the transfer runs natively without a workaround.
 - PA5/PA7/PA6 use AF5. The peer inverts 12 34 56 hex to ED CB A9. Each SR read supplies
-  8 µs at a 1 MHz serial rate. Forcing the model's internal SS low just after the first
-  CSTART makes the transfer return `ModeFault`. MODF remains set. No retry is claimed.
+  8 µs at a 1 MHz serial rate. Asserting the active-high internal SS (CR1.SSI = 1) just
+  after the first CSTART makes the transfer return `ModeFault`. MODF remains set. No retry
+  is claimed.
 - `new_blocking_txonly` omits PA6 but still selects full duplex. A 20-byte
   [blocking write][write] sends 20 copies of AC hex, reaches TXC and returns success
   with RXP and OVR set. A separate control changes COMM to simplex TX while SPE is
@@ -96,9 +93,8 @@ USB class stack or full descriptor walk.
 ## ADC, timers, EXTI and watchdog
 
 - [ADC1](../../docs/system-peripherals.md) checks regulator enable, linear calibration
-  request, ADCAL and ADEN in order. The model lacks DIFSEL, CFGR2 and ADCALLIN.
-  The adapter accepts only zero for the two registers and preserves ADCALLIN in CR
-  readback without modeling calibration factors. PA0 and PA3 select channels 16 and 15.
+  request (`CR.ADCALLIN`), ADCAL and ADEN in order, alongside zero `CFGR2` and `DIFSEL`
+  handled natively by `Adc1`. PA0 and PA3 select channels 16 and 15.
   The host checks PCSEL and rank one before each explicit conversion. The guest reads
   0x1234 and 0xabcd. Both EOC and EOS rise and the DR read clears only EOC.
   See RM0468 Rev 3 §§28.4, 28.6–7.
@@ -128,11 +124,9 @@ at 0x08000000 and preempts at eligible instruction boundaries. Pending futures
 resume only on a wake. Each marker or injection wait allows 65,536 instructions.
 Unexpected accesses, panics, opcodes and exhausted budgets fail.
 
-Startup assumes zero for SYSCFG_UR18, RCC_BDCR and RCC_AHB1LPENR. The Synopsys
-code reads core offset 0x50 as GHWCFG4. The internal FS path ignores its PHY width.
-The host supplies zero for this unmodeled read. See [RM0468 Rev 3][rm] §§6.8, 8.7,
-12.4 and 62.14 and [DS13313 Rev 5][ds] Tables 7–8. There is no general MMIO fallback.
-No board capture, electrical timing, IRQ latency or silicon revision was tested.
+`SYSCFG_UR18`, `RCC_BDCR`, `RCC_AHB1LPENR`, `ADC_DIFSEL`, `ADC_CFGR2`, `ADC_CR.ADCALLIN`,
+`SPI.CFG2.SSIOP` and `USB_GHWCFG4` are handled natively by `Stm32h723`. There is no general
+MMIO fallback. No board capture, electrical timing, IRQ latency or silicon revision was tested.
 
 [keel]: https://github.com/hxyulin/keel/commit/da95381ee16403b2b10bb2787740375a3606d0e2
 [rm]: https://www.st.com/resource/en/reference_manual/dm00603761.pdf

@@ -1,14 +1,16 @@
 //! Multi-instance STM32H723 peripherals and an absolute-address bus.
 //! RM0468 Rev 3 Tables 7, 53, 118, 140 and §§8.5–7. PM0253 Rev 6 §§4.2–4.
 
+mod dcache;
 mod dma_dual;
 mod fdcan_bank;
 mod gpio_banks;
 mod serial_bank;
 mod system;
 
+pub use dcache::{CacheMemory, CachePolicy, CacheStats, DataCache, policy_for};
 pub use dma_dual::{DmaController, DmaMemory};
-pub use fdcan_bank::FdcanBank;
+pub use fdcan_bank::{CanBus, CanId, FdcanBank, WireFrame};
 pub use gpio_banks::{GpioBanks, PinLevel};
 pub use serial_bank::SerialBank;
 pub use system::{
@@ -16,14 +18,15 @@ pub use system::{
 };
 
 use super::{
-    Adc1, CanFrame, CanLevel, Exception, Exti, FdcanRecovery, I2c, I2cTarget, Iwdg, Nvic, OctoSpi,
-    PwmTimer, PwmTimerKind, Rcc, RegisterError, ResetCause, RtcBackup, RxEvent, Spi, SysTick, Tim2,
-    UsbOtgHs,
+    Adc1, CanFrame, CanLevel, CrcUnit, Exception, Exti, FdcanRecovery, I2c, I2cTarget, Iwdg, Nvic,
+    OctoSpi, PwmOutput, PwmTimer, PwmTimerKind, Rcc, RegisterError, ResetCause, RtcBackup, RxEvent,
+    Spi, SysTick, Tim2, UsbOtgHs,
 };
 use RegisterError::{Access, State};
 use serial_bank::PORTS;
 type Exchange = fn(u8) -> u8;
 const RCC: u32 = 0x5802_4400;
+const CRC: u32 = 0x5802_4c00;
 const GPIO: u32 = 0x5802_0000;
 const EXTI: u32 = 0x5800_0000;
 const MUX: u32 = 0x4002_0800;
@@ -77,6 +80,7 @@ enum Device {
     Iwdg,
     Adc,
     Rtc,
+    Crc,
     System,
     Nvic,
     SysTick,
@@ -86,6 +90,7 @@ enum Device {
 fn gate(base: u32) -> Option<(u32, u32)> {
     Some(match base {
         GPIO..=0x5802_1fff => (0xe0, (base - GPIO) / 1024),
+        CRC => (0xe0, 19),
         0x5800_0400 => (0xf4, 1),
         CAN..=0x4000_d7ff => (0xec, 8),
         USB..=0x4007_ffff => (0xd8, 25),
@@ -143,6 +148,8 @@ pub struct Stm32h723<T = NoTarget> {
     pub adc: Adc1,
     /// Backup domain retained across system reset.
     pub rtc: RtcBackup,
+    /// Hardware CRC unit at 0x5802_4c00.
+    pub crc: CrcUnit,
     /// MPU queries, debug controls and core fault injection.
     pub system: SystemBlock,
     /// Debugger halt input for the independent watchdog.
@@ -188,6 +195,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
             iwdg: Default::default(),
             adc: Default::default(),
             rtc: Default::default(),
+            crc: Default::default(),
             system: Default::default(),
             halted: false,
             timer_requests: [0; 2],
@@ -243,6 +251,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
             0x5800_4800 => Device::Iwdg,
             ADC => Device::Adc,
             0x5800_4000 => Device::Rtc,
+            CRC => Device::Crc,
             _ if serial_bank::index(base).is_ok() => Device::Serial,
             _ if let Some(i) = SPI.iter().position(|&b| b == base) => Device::Spi(i),
             _ if let Some(i) = PWM.iter().position(|&(b, _)| b == base) => Device::Pwm(i),
@@ -250,7 +259,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
                 0xe000_e010..=0xe000_e01f => Device::SysTick,
                 0xe000_e100..=0xe000_e4a3
                 | 0xe000_ed04
-                | 0xe000_ed20..=0xe000_ed23
+                | 0xe000_ed18..=0xe000_ed23
                 | 0xe000_ef00 => Device::Nvic,
                 _ => Device::System,
             },
@@ -259,10 +268,14 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
     }
 
     fn apply_rcc(&mut self, off: u32, value: u32) {
+        self.gpio.exti.set_csi_running(self.rcc.csi_running());
         self.dma.clock(
             self.rcc.read32(0xd8).expect("AHB1ENR"),
             self.rcc.read32(0x80).expect("AHB1RSTR"),
         );
+        if off == 0x70 && self.rcc.bdcr() & (1 << 16) != 0 {
+            self.rtc = Default::default();
+        }
         if !(0x7c..=0x9c).contains(&off) {
             return;
         }
@@ -272,10 +285,11 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
         if off == 0x88 {
             self.gpio.reset(value)
         }
+        if reset(CRC) {
+            self.crc = Default::default();
+        }
         if reset(0x5800_0400) {
-            for route in [0x408, 0x40c, 0x410, 0x414] {
-                self.gpio.exti.write32(route, 0).expect("valid EXTICR");
-            }
+            self.gpio.exti.reset_syscfg();
         }
         for (i, p) in PORTS.iter().enumerate() {
             if reset(p.base) {
@@ -350,6 +364,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
             Device::Iwdg => self.iwdg.read32(off),
             Device::Adc => self.adc.read32(off),
             Device::Rtc => self.rtc.read32(off, &self.rcc),
+            Device::Crc => self.crc.read32(off),
             Device::System => self.system.read32(addr),
             Device::Nvic | Device::SysTick => {
                 let mut bytes = [0; 4];
@@ -396,6 +411,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
             Device::Iwdg => self.iwdg.write32(off, v)?,
             Device::Adc => self.adc.write32(off, v)?,
             Device::Rtc => self.rtc.write32(off, v, &self.rcc)?,
+            Device::Crc => self.crc.write32(off, v)?,
             Device::System => {
                 self.system.write32(addr, v)?;
                 if addr == 0xe000_ed0c && v >> 16 == 0x05fa {
@@ -418,6 +434,7 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
         let result = match dev {
             Device::Rcc if width == 2 => self.rcc.read16(off)?.into(),
             Device::Iwdg if width == 2 => self.iwdg.read16(off)?.into(),
+            Device::Tim2 if width == 2 => self.tim2.read16(off)?.into(),
             Device::Pwm(i) if width == 2 => self.pwm[i].read16(off)?.into(),
             Device::Adc if width == 2 && off == 0x40 => self.adc.read32(off)?,
             Device::Dma if addr >= MUX => self.dma.read32(addr & !3)? >> (8 * (addr & 3)),
@@ -440,14 +457,20 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
     fn write_lane(&mut self, addr: u32, width: u32, v: u32) -> Result<(), RegisterError> {
         let (dev, off) = self.decode(addr)?;
         match dev {
-            Device::Rcc if width == 2 => self.rcc.write16(off, v as u16)?,
+            Device::Rcc if width == 2 => {
+                self.rcc.write16(off, v as u16)?;
+                self.gpio.exti.set_csi_running(self.rcc.csi_running());
+            }
             Device::Iwdg if width == 2 => self.iwdg.write16(off, v as u16)?,
+            Device::Tim2 if width == 2 => self.tim2.write16(off, v as u16)?,
             Device::Pwm(i) if width == 2 => {
                 self.pwm[i].write16(off, v as u16)?;
                 if i == 1 && off == 0x14 {
                     self.advance_tim3(0)
                 }
             }
+            Device::Crc if width == 2 => self.crc.write16(off, v as u16)?,
+            Device::Crc if width == 1 => self.crc.write8(off, v as u8)?,
             Device::Dma if addr >= MUX => self.dma.write32(
                 addr & !3,
                 merge(self.dma.read32(addr & !3)?, addr, width, v),
@@ -491,6 +514,36 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
     /// Write a data byte or an individual implemented register lane.
     pub fn write8(&mut self, addr: u32, v: u8) -> Result<(), RegisterError> {
         self.write_lane(addr, 1, v.into())
+    }
+
+    /// Read an aligned doubleword from shared FDCAN message RAM.
+    pub fn read64(&mut self, addr: u32) -> Result<u64, RegisterError> {
+        if !self.active(CAN) {
+            return Err(State);
+        }
+        let v = self.fdcan.read64(addr)?;
+        self.refresh_interrupts();
+        Ok(v)
+    }
+
+    /// Write an aligned doubleword to shared FDCAN message RAM.
+    pub fn write64(&mut self, addr: u32, v: u64) -> Result<(), RegisterError> {
+        if !self.active(CAN) {
+            return Err(State);
+        }
+        self.fdcan.write64(addr, v)?;
+        self.refresh_interrupts();
+        Ok(())
+    }
+
+    /// Inspect a PWM timer channel's active output state before GPIO routing.
+    /// `base` is one of TIM1, TIM3, TIM5 or TIM12, and `channel` is 1-based.
+    pub fn pwm_output(&self, base: u32, channel: u8) -> Result<PwmOutput, RegisterError> {
+        let i = PWM.iter().position(|&(b, _)| b == base).ok_or(Access)?;
+        if !self.active(base) {
+            return Err(State);
+        }
+        self.pwm[i].channel_output(channel)
     }
 
     /// Change a board input, then deliver any routed EXTI interrupt.
@@ -539,10 +592,35 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
         Ok(result)
     }
 
+    /// Run one standard or extended frame arbitration on a clocked controller.
+    pub fn arbitrate_wire(
+        &mut self,
+        bus: u8,
+        peer: Option<WireFrame>,
+    ) -> Result<Option<WireFrame>, RegisterError> {
+        if !self.active(CAN) {
+            return Err(State);
+        }
+        let result = self.fdcan.arbitrate_wire(bus, peer)?;
+        self.refresh_interrupts();
+        Ok(result)
+    }
+
     /// Select the next eligible exception, including current external stimulus.
     pub fn select(&mut self, primask: bool) -> Option<Exception> {
         self.refresh_interrupts();
         self.nvic.select(primask)
+    }
+
+    /// Select the next eligible exception honoring PRIMASK, FAULTMASK and BASEPRI.
+    pub fn select_masked(
+        &mut self,
+        primask: bool,
+        faultmask: bool,
+        basepri: u8,
+    ) -> Option<Exception> {
+        self.refresh_interrupts();
+        self.nvic.select_masked(primask, faultmask, basepri)
     }
 
     /// Sample all modeled level-sensitive sources and synchronize serial pad drivers.
@@ -631,6 +709,10 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
             }
         }
         let Some((_, _, id)) = best else {
+            if self.dma.pump_flush(memory) || self.dma.pump_m2m(memory) {
+                self.refresh_interrupts();
+                return Ok(true);
+            }
             return Ok(false);
         };
         if matches!(id, 24 | 27) {
