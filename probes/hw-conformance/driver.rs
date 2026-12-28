@@ -174,7 +174,7 @@ fn expected() -> Vec<(u32, &'static str, u32)> {
             ("ODR reset", 0),
             ("EXTICR1", 3),
             ("masked CPUPR1", 0),
-            ("unmasked CPUPR1", 0),
+            ("untriggered SWIER1", 0),
             ("EXTI0 IRQ idle", 0),
             ("SWIER1 -> CPUPR1", 1),
             ("EXTI0 IRQ", 1),
@@ -244,13 +244,17 @@ fn expected() -> Vec<(u32, &'static str, u32)> {
     group(
         0x700,
         &[
-            ("SSM + MASTER", 0x0440_0000),
+            ("SSM, MODF clears MASTER", 0x0400_0000),
             ("MODF", 512),
             ("SPE", 0),
             ("MASTER", 0),
             ("SPI1 IRQ", 1),
             ("MODF cleared", 0),
             ("SPI1 IRQ cleared", 0),
+            ("SSI=1 keeps MASTER", 0x0440_0000),
+            ("SSOE suppresses MODF", 1),
+            ("SSIOP+SSI=0 keeps MASTER", 0x1440_0000),
+            ("SSIOP+SSI=1 trips MODF", 512),
         ],
     );
     group(

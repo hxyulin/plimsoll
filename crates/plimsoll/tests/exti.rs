@@ -50,7 +50,12 @@ fn each_line_routes_the_selected_ports_falling_edge_to_the_correct_vector() {
 #[test]
 fn software_triggers_self_clear_and_shared_irqs_survive_partial_acknowledgement() {
     let mut x = Exti::default();
-    x.write32(0, 0xffff).unwrap();
+    x.write32(0x80, 0xffff).unwrap();
+    // Without RTSR1 or FTSR1 enabled, SWIER1 does not latch CPUPR1 (RM0468 §20.5.5).
+    x.write32(8, 0xffff).unwrap();
+    assert_eq!(x.read32(0x88), Ok(0));
+    x.write32(0, 0x00ff).unwrap();
+    x.write32(4, 0xff00).unwrap();
     x.write32(0x80, 0xfffe).unwrap();
     x.write32(8, 0xffff).unwrap();
     assert_eq!(x.read32(8), Ok(0));

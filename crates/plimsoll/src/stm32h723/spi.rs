@@ -12,6 +12,7 @@ const COMM_MASK: u32 = 3 << 17;
 const MASTER: u32 = 1 << 22;
 const SSM: u32 = 1 << 26;
 const SSIOP: u32 = 1 << 28;
+const SSOE: u32 = 1 << 29;
 const EOT: u32 = 8;
 const TXTF: u32 = 16;
 const OVR: u32 = 64;
@@ -60,17 +61,21 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
     }
 
     /// Drive the physical level of the external NSS input pin.
-    /// An asserted hardware NSS triggers a mode fault while the master is enabled.
+    /// An asserted hardware NSS triggers a mode fault in multi-master mode (SSOE = 0),
+    /// even while SPE is clear (RM0468 Rev 3 §55.4.12; verified on STM32H723VG Rev Z).
     pub fn set_nss_low(&mut self, low: bool) {
         self.nss_low = low;
-        if self.cr1 & SPE != 0 && self.cfg2 & (SSM | MASTER) == MASTER && self.nss_active(self.cr1)
-        {
+        if self.cfg2 & (SSM | MASTER) == MASTER && self.nss_active(self.cr1) {
             self.trigger_modf();
         }
     }
 
-    // RM0468 Rev 3 §§55.4, 55.11.1 and 55.11.4. SSM selects the level fed to SSIOP.
+    // RM0468 Rev 3 §§55.4, 55.4.12, 55.11.1 and 55.11.4. SSOE = 1 selects single-master
+    // mode and disables MODF detection even with SSM = 1 (verified on STM32H723VG Rev Z).
     fn nss_active(&self, cr1: u32) -> bool {
+        if self.cfg2 & SSOE != 0 {
+            return false;
+        }
         let high = if self.cfg2 & SSM != 0 {
             cr1 & SSI != 0
         } else {
@@ -150,9 +155,15 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
                     self.phase = 0;
                     self.remaining = 0;
                     self.cr1 = value & !CSTART;
+                    if self.cfg2 & MASTER != 0 && self.nss_active(self.cr1) {
+                        self.trigger_modf();
+                    }
                 } else if self.flags & MODF != 0 {
                     // RM0468 §55.4.12: SPE cannot be set while MODF remains latched.
                     self.cr1 = value & !(SPE | CSTART);
+                    if self.cfg2 & MASTER != 0 && self.nss_active(self.cr1) {
+                        self.trigger_modf();
+                    }
                 } else {
                     if self.cfg2 & MASTER == 0 {
                         return Err(Configuration);
@@ -179,7 +190,10 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
                 && value & MASTER != 0
                 && matches!(value & COMM_MASK, 0 | COMM_TX_ONLY) =>
             {
-                self.cfg2 = value
+                self.cfg2 = value;
+                if self.nss_active(self.cr1) {
+                    self.trigger_modf();
+                }
             }
             0x10 if value & !0x7ff == 0 => self.ier = value,
             0x18 if value & !0xff8 == 0 => self.flags &= !value,

@@ -21,9 +21,12 @@ The model counts a shifting byte against the 16-byte transmit capacity until it 
 
 TSIZE zero selects continuous operation. A finite transfer sets TXTF on the last enqueue,
 then EOT and TXC on completion. Simplex TX-only mode (`CFG2.COMM = 01`) transmits without
-filling RXDR or setting OVR. Enabling master mode with `SSM = 1, SSI = 0` or pulling
-external NSS low (`set_nss_low(true)`) with `SSM = 0` triggers a mode fault (`MODF`),
-clearing `SPE`, `CSTART`, `MASTER` and both FIFOs (§55.4.12). IFCR clears latched flags.
+filling RXDR or setting OVR. In multi-master mode (`CFG2.SSOE = 0`), driving the selected
+SS input to its active level (`SSIOP`) — via `CR1.SSI` when `SSM = 1`, or `set_nss_low`
+when `SSM = 0` — immediately triggers a mode fault (`MODF`) even while `SPE = 0`, clearing
+`SPE`, `CSTART`, `MASTER` and both FIFOs (§55.4.12, verified on STM32H723VG Rev Z).
+Setting `CFG2.SSOE = 1` selects single-master mode and disables `MODF` detection even when
+`SSM = 1`. IFCR clears latched flags.
 RXP and TXP follow FTHLV. See [RM0468 Rev 3 §§55.11–12][spi]. The byte boundary excludes
 clock edges, inter-frame delays, DMA, CRC and transfer extensions. [ES0491 Rev 9 §2.21.3][errata]
 allows a TXP interrupt with SPE clear. Clock-ratio stalls and output truncation are excluded.

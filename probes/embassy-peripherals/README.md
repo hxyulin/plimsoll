@@ -22,13 +22,14 @@ embassy-usb-synopsys-otg 0.3.3. The guest calls the drivers directly.
 - [Initialization][spi] writes all ones to IFCR, including reserved bits
   ([RM0468 Rev 3][rm] §55.11.7). The host requires a configuration error and retries
   only bits 11–3. No hardware effect from the reserved bits is assumed.
-- Embassy programs CFG2 = 0xb4400000 with active-high SSIOP, SSM and MASTER, then
-  CR1 = 1 with SSI low. With SSIOP polarity modeled (RM0468 §§55.4, 55.11.1, 55.11.4),
+- Embassy programs CFG2 = 0xb4400000 with AFCNTR, SSOE, active-high SSIOP, SSM and MASTER,
+  then CR1 = 1 with SSI low. With SSIOP polarity modeled (RM0468 §§55.4, 55.11.1, 55.11.4),
   low SSI is inactive and the transfer runs natively without a workaround.
 - PA5/PA7/PA6 use AF5. The peer inverts 12 34 56 hex to ED CB A9. Each SR read supplies
-  8 µs at a 1 MHz serial rate. Asserting the active-high internal SS (CR1.SSI = 1) just
-  after the first CSTART makes the transfer return `ModeFault`. MODF remains set. No retry
-  is claimed.
+  8 µs at a 1 MHz serial rate. Because Embassy sets `CFG2.SSOE = 1` (single-master mode,
+  which suppresses `MODF` on STM32H723VG Rev Z even with `SSM = 1`), the fault case clears
+  `SSOE` while disabled before asserting `CR1.SSI = 1` just after the first `CSTART`; the
+  transfer then returns `ModeFault` with `MODF` latched. No retry is claimed.
 - `new_blocking_txonly` omits PA6 but still selects full duplex. A 20-byte
   [blocking write][write] sends 20 copies of AC hex, reaches TXC and returns success
   with RXP and OVR set. A separate control changes COMM to simplex TX while SPE is

@@ -48,7 +48,7 @@ fn invalid_port_pin_or_offset_never_mutates_exti_state() {
     let offset: u32 = kani::any();
     kani::assume(!matches!(
         offset,
-        0 | 4 | 8 | 0x80 | 0x88 | 0x408 | 0x40c | 0x410 | 0x414
+        0 | 4 | 8 | 0x80 | 0x88 | 0x408 | 0x40c | 0x410 | 0x414 | 0x420 | 0x748
     ));
 
     let mut exti = Exti::default();

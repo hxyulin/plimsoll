@@ -87,6 +87,7 @@ fn modeled_events_pend_their_own_vectors() {
 fn exti_lines_reach_individual_and_shared_vectors() {
     for line in 0..16 {
         let mut bus = Stm32h723::default();
+        bus.write32(base("EXTI"), 1 << line).unwrap();
         bus.write32(base("EXTI") + 0x80, 1 << line).unwrap();
         bus.write32(base("EXTI") + 8, 1 << line).unwrap();
         let vector = match line {

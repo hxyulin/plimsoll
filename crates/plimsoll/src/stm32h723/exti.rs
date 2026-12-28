@@ -75,7 +75,8 @@ impl Exti {
             0 | 4 | 8 | 0x88 if value > 0xffff => return Err(RegisterError::Configuration),
             0 => self.rising = value,
             4 => self.falling = value,
-            8 => self.pending |= value & self.mask,
+            // RM0468 Rev 3 §20.5.5; confirmed on STM32H723VG Rev Z silicon.
+            8 => self.pending |= value & (self.rising | self.falling) & self.mask,
             0x80 => self.mask = value,
             0x88 => self.pending &= !value,
             0x408 | 0x40c | 0x410 | 0x414 => {

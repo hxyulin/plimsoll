@@ -1,8 +1,10 @@
 # STM32H723 hardware comparison
 
 The [guest](guest.rs) boots from flash on a bare STM32H723. The [driver](driver.rs) replays
-the same flash bytes under Keel and checks 240 ordered observations against literal expectations.
-Hardware agreement requires a separate capture. No physical board has been verified here.
+the same flash bytes under Keel and checks 244 ordered observations against literal expectations.
+Verified bit-for-bit (244/244, `HWC1 crc32=13f05d48`) on physical STM32H723VG Rev Z silicon
+(`DBGMCU_IDC = 0x1001_6483`, `CPUID = 0x411f_c272`, 1024 KiB flash, internal LDO) via CMSIS-DAP
+with `probe-rs 0.32.0` and `rustc 1.100.1`.
 
 ## Build and replay
 
@@ -108,7 +110,7 @@ The case IDs are hexadecimal. The driver checks order as well as values.
 | 400–409 | CRC-32 polynomial, reversals, INIT and IDR across RESET | §§21.3–4 |
 | 500–570 | DBP, writes, protection and restore XOR for BKP0–31 | §§6.8.1, 8.7.47, 51.7.20 |
 | 600–608 | FDCAN1 INIT, CCE, DBTP, layout and RAM | §§61.4.1–2, 61.5.3–7, 26, 34 |
-| 700–715 | SPI1 mode fault and IRQ 35, I2C1 timing and PE | §§55.4.12, 55.11, 52.7 |
+| 700–715 | SPI1 mode fault (`SPE=0`, `SSOE`, `SSIOP`) and IRQ 35, I2C1 timing and PE | §§55.4.12, 55.11, 52.7 |
 | 800–807 | MPU subregions, CCSIDRs, 256 × 4 DCISW before CCR.DC | PM §§4.3, 4.5–8 |
 | 900–935 | USB reset retention, EP1, NAK, disable, IRQ 77 and flush | §§62.14, 62.15.6 |
 

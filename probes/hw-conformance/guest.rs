@@ -163,12 +163,16 @@ fn gpio(log: &mut Log) {
     write(EXTI + 0x408, 3);
     log.push(0x208, read(EXTI + 0x408) & 15);
     let masked = read(EXTI + 0x80) & !1;
+    write(EXTI, 1);
     write(EXTI + 0x80, masked);
     write(EXTI + 8, 1);
     log.push(0x209, read(EXTI + 0x88) & 1);
     write(EXTI + 0x80, masked | 1);
+    write(EXTI, 0);
+    write(EXTI + 8, 1);
     log.push(0x20a, read(EXTI + 0x88) & 1);
     log.irq(0x20b, 6);
+    write(EXTI, 1);
     write(EXTI + 8, 1);
     log.push(0x20c, read(EXTI + 0x88) & 1);
     log.irq(0x20d, 6);
@@ -290,6 +294,19 @@ fn serial(log: &mut Log) {
     log.push(0x705, read(SPI + 20) & 512);
     clear_irq(35);
     log.irq(0x706, 35);
+    write(SPI, 0x1000);
+    write(SPI + 12, (1 << 26) | (1 << 22));
+    log.push(0x707, read(SPI + 12) & 0x0440_0000);
+    write(SPI + 12, (1 << 29) | (1 << 28) | (1 << 26) | (1 << 22));
+    write(SPI, 0x1001);
+    log.push(0x708, (read(SPI) & 1) | (read(SPI + 20) & 512));
+    write(SPI, 0);
+    write(SPI + 12, (1 << 28) | (1 << 26) | (1 << 22));
+    log.push(0x709, read(SPI + 12) & 0x1440_0000);
+    write(SPI, 0x1000);
+    log.push(0x70a, (read(SPI + 12) & (1 << 22)) | (read(SPI + 20) & 512));
+    write(SPI + 24, 512);
+    clear_irq(35);
 
     log.push(0x710, read(I2C));
     log.push(0x711, read(I2C + 16));

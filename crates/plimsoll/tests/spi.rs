@@ -132,17 +132,18 @@ fn simplex_tx_only_sends_without_rx_overrun_and_modf_disables_master() {
             seen.push(b);
             0xff
         });
-        // CFG2: MASTER | COMM=01 (simplex TX) | SSM.
+        // CFG2: MASTER | COMM=01 (simplex TX) | SSM with SSI=0 faults immediately at SPE=0.
         spi.write32(12, (1 << 26) | (1 << 22) | (1 << 17)).unwrap();
-        // Enabling with SSM=1 and SSI=0 triggers MODF, clearing SPE and MASTER.
-        spi.write32(0, 1).unwrap();
-        assert_eq!(spi.read32(0), Ok(0));
         assert_eq!(spi.read32(12).unwrap() & (1 << 22), 0);
         assert_ne!(spi.read32(0x14).unwrap() & (1 << 9), 0); // MODF
+        // SPE cannot be set while MODF remains latched.
+        spi.write32(0, 1).unwrap();
+        assert_eq!(spi.read32(0), Ok(0));
         spi.write32(0x18, 1 << 9).unwrap();
         assert_eq!(spi.read32(0x14).unwrap() & (1 << 9), 0);
 
-        // Re-enable with SSI=1; send 20 bytes without reading RXDR -> no OVR, no RXP.
+        // Set SSI=1 before restoring MASTER; send 20 bytes without reading RXDR -> no OVR, no RXP.
+        spi.write32(0, 0x1000).unwrap();
         spi.write32(12, (1 << 26) | (1 << 22) | (1 << 17)).unwrap();
         spi.write32(0, 0x1201).unwrap(); // SSI | CSTART | SPE
         for b in 0..20u8 {
@@ -154,7 +155,14 @@ fn simplex_tx_only_sends_without_rx_overrun_and_modf_disables_master() {
     }
     assert_eq!(seen.len(), 20);
 
-    // Hardware-NSS (SSM=0): external NSS pulled low while enabled triggers MODF.
+    // Hardware-NSS (SSM=0): external NSS pulled low triggers MODF even while SPE=0.
+    let mut spi = Spi::new(|b| b);
+    spi.write32(12, 1 << 22).unwrap();
+    spi.set_nss_low(true);
+    assert_eq!(spi.read32(12).unwrap() & (1 << 22), 0);
+    assert_ne!(spi.read32(0x14).unwrap() & (1 << 9), 0);
+
+    // Hardware-NSS (SSM=0) while enabled also clears SPE and MASTER.
     let mut spi = Spi::new(|b| b);
     spi.write32(12, 1 << 22).unwrap();
     spi.write32(0, 0x201).unwrap();
@@ -165,7 +173,7 @@ fn simplex_tx_only_sends_without_rx_overrun_and_modf_disables_master() {
 }
 
 #[test]
-fn software_nss_can_fault_on_either_level() {
+fn software_nss_can_fault_on_either_level_and_ssoe_disables_modf() {
     for active_high in [0, 1] {
         let master = (1 << 26) | (1 << 22) | (active_high << 28);
         let inactive = (1 - active_high) << 12;
@@ -174,16 +182,29 @@ fn software_nss_can_fault_on_either_level() {
         for start_inactive in [false, true] {
             let mut spi = Spi::new(|b| b);
             spi.set_nss_low(active_high == 0); // Software NSS ignores the physical input.
-            spi.write32(0x0c, master).unwrap();
             if start_inactive {
+                spi.write32(0, inactive).unwrap();
+                spi.write32(0x0c, master).unwrap();
                 spi.write32(0, 0x201 | inactive).unwrap();
                 assert_eq!(spi.read32(0), Ok(0x201 | inactive));
                 assert_eq!(spi.read32(0x14).unwrap() & 0x200, 0);
+                spi.write32(0, 0x201 | active).unwrap();
+            } else {
+                spi.write32(0, active).unwrap();
+                spi.write32(0x0c, master).unwrap();
             }
-            spi.write32(0, 0x201 | active).unwrap();
             assert_eq!(spi.read32(0).unwrap() & 0x201, 0);
             assert_eq!(spi.read32(0x0c).unwrap() & (1 << 22), 0);
             assert_eq!(spi.read32(0x14).unwrap() & 0x200, 0x200);
         }
+
+        // SSOE = 1 suppresses MODF even when SSM = 1 and SSI is at the active level.
+        let mut spi = Spi::new(|b| b);
+        spi.write32(0, active).unwrap();
+        spi.write32(0x0c, master | (1 << 29)).unwrap();
+        spi.write32(0, 0x201 | active).unwrap();
+        assert_eq!(spi.read32(0), Ok(0x201 | active));
+        assert_eq!(spi.read32(0x0c), Ok(master | (1 << 29)));
+        assert_eq!(spi.read32(0x14).unwrap() & 0x200, 0);
     }
 }

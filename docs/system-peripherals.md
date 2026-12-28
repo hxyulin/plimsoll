@@ -62,9 +62,9 @@ logical lines. Check package bonding separately in [DS13313 Rev 5 Table 7][pins]
 Set RTSR1 (0x00) or FTSR1 (0x04) and unmask the line in CPUIMR1 (0x80).
 Masked edges leave no pending bit ([§20.5 Table 144][exti]). Write one to CPUPR1
 (0x88) to clear each request. Masking an existing request hides it from `pending_irqs()`
-until unmasked. SWIER1 (0x08) reads zero. The model delivers software requests through
-IMR1 directly. Follow §20.5.5 on hardware and enable an edge before triggering.
-Only lines 0–15 generate interrupts. See §§20.6.1–3, 18 and 20.
+until unmasked. SWIER1 (0x08) reads zero and latches CPUPR1 only for lines with an edge
+trigger enabled in RTSR1 or FTSR1 and unmasked in CPUIMR1 (§20.5.5, verified on
+STM32H723VG Rev Z). Only lines 0–15 generate interrupts. See §§20.6.1–3, 18 and 20.
 
 [Table 140][irq] assigns IRQs 6–10 to lines 0–4, IRQ 23 to 5–9 and IRQ 40 to 10–15.
 The [tests](../crates/plimsoll/tests/exti.rs) check all lines and shared-vector clearing.

@@ -270,7 +270,10 @@ fn spi_reports_mode_fault_and_keeps_overrun_after_a_long_write() {
                 b.soc.write32(SPI + 12, 0xb442_0000).unwrap();
             }
             if case == 1 {
-                // CFG2 has SSIOP=1 (active-high SS) and SSM=1; asserting SSI=1 triggers MODF.
+                // Embassy enables SSOE (single-master mode), which suppresses MODF on silicon
+                // even with SSM=1. Clear SSOE while disabled to inject a multi-master MODF.
+                b.wait_for(&mut cpu, |b| b.writes.last() == Some(&(SPI, 0)));
+                b.soc.write32(SPI + 12, 0x9440_0000).unwrap();
                 b.wait_for(&mut cpu, |b| b.writes.last() == Some(&(SPI, 0x201)));
                 b.soc.write32(SPI, 0x1001).unwrap();
                 assert_eq!(b.reg(SPI + 0x14) & 0x200, 0x200);

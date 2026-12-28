@@ -14,6 +14,7 @@ const SSI: u32 = 1 << 12;
 const MASTER: u32 = 1 << 22;
 const SSM: u32 = 1 << 26;
 const SSIOP: u32 = 1 << 28;
+const SSOE: u32 = 1 << 29;
 const RXP: u32 = 1;
 const EOT: u32 = 8;
 const OVR: u32 = 64;
@@ -24,31 +25,39 @@ const MODF: u32 = 1 << 9;
 fn modf_disables_master_and_clears_spe_for_both_ssm_and_hardware_nss() {
     let ssm: bool = kani::any();
     let ssi: bool = kani::any();
+    let ssoe: bool = kani::any();
     let active_high: bool = kani::any();
     let nss_low: bool = kani::any();
     let mut spi = Spi::new(|byte| byte);
     spi.set_nss_low(nss_low);
+    spi.write32(0, if ssi { SSI } else { 0 }).unwrap();
     spi.write32(
         0x0c,
-        MASTER | if ssm { SSM } else { 0 } | if active_high { SSIOP } else { 0 },
+        MASTER
+            | if ssm { SSM } else { 0 }
+            | if active_high { SSIOP } else { 0 }
+            | if ssoe { SSOE } else { 0 },
     )
     .unwrap();
+
+    let fault = !ssoe
+        && match (ssm, active_high) {
+            (true, false) => !ssi,
+            (true, true) => ssi,
+            (false, false) => nss_low,
+            (false, true) => !nss_low,
+        };
+    assert_eq!(spi.read32(0x14).unwrap() & MODF != 0, fault);
+    assert_eq!(spi.read32(0x0c).unwrap() & MASTER != 0, !fault);
+
     spi.write32(0, SPE | CSTART | if ssi { SSI } else { 0 })
         .unwrap();
-
-    let fault = match (ssm, active_high) {
-        (true, false) => !ssi,
-        (true, true) => ssi,
-        (false, false) => nss_low,
-        (false, true) => !nss_low,
-    };
-    assert_eq!(spi.read32(0x14).unwrap() & MODF != 0, fault);
     assert_eq!(spi.read32(0).unwrap() & SPE != 0, !fault);
     assert_eq!(spi.read32(0).unwrap() & CSTART != 0, !fault);
     assert_eq!(spi.read32(0x0c).unwrap() & MASTER != 0, !fault);
 
-    // Also trip the fault with SPE and CSTART already set.
-    if !fault {
+    // Also trip the fault with SPE and CSTART already set when SSOE = 0.
+    if !fault && !ssoe {
         if ssm {
             spi.write32(0, SPE | if active_high { SSI } else { 0 })
                 .unwrap();
