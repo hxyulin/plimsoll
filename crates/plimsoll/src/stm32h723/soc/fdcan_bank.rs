@@ -32,7 +32,9 @@ const ILE: usize = 0x5c / 4;
 const GFC: usize = 0x80 / 4;
 const SIDFC: usize = 0x84 / 4;
 const XIDFC: usize = 0x88 / 4;
-const XIDAM: usize = 0x8c / 4;
+// RM0468 Rev 3 §61.5.21 & verified on STM32H723VG Rev Z: XIDAM is at 0x90 (0x8c is reserved;
+// ST's STM32H723 SVD erroneously lists 0x8c).
+const XIDAM: usize = 0x90 / 4;
 const HPMS: usize = 0x94 / 4;
 const NDAT1: usize = 0x98 / 4;
 const NDAT2: usize = 0x9c / 4;
@@ -64,8 +66,10 @@ const EW: u32 = 1 << 6;
 const BO: u32 = 1 << 7;
 const ERROR_STATUS: u32 = EP | EW | BO;
 const MON: u32 = 1 << 5;
+const TEST_MODE: u32 = 1 << 7;
 const FDOE: u32 = 1 << 8;
 const BRSE: u32 = 1 << 9;
+const LBCK: u32 = 1 << 4;
 const STD_ID_MASK: u32 = 0x7ff;
 const EXT_ID_MASK: u32 = 0x1fff_ffff;
 const RTR: u32 = 1 << 29;
@@ -360,18 +364,22 @@ impl Controller {
         let config = self.recovery_reg(0x18) & 2 != 0;
         match reg {
             CCCR => {
-                let modes = FDOE | BRSE | MON;
+                let modes = FDOE | BRSE | MON | TEST_MODE;
                 if value & !(modes | 3) != 0 {
                     return Err(Configuration);
                 }
                 if !config
-                    && (value & (FDOE | BRSE) != self.regs[CCCR] & (FDOE | BRSE)
+                    && (value & (FDOE | BRSE | TEST_MODE)
+                        != self.regs[CCCR] & (FDOE | BRSE | TEST_MODE)
                         || value & MON & !self.regs[CCCR] != 0)
                 {
                     return Err(State);
                 }
                 self.recovery.write32(0x18, value & 3)?;
                 self.regs[CCCR] = value & modes;
+                if value & TEST_MODE == 0 {
+                    self.regs[TEST] = 0;
+                }
                 if !config && self.recovery_reg(0x18) & 2 != 0 {
                     self.tx = Fifo::default();
                     self.rx = Default::default();
@@ -426,7 +434,7 @@ impl Controller {
             IE | ILS | ILE => return Err(Configuration),
             _ => {
                 let valid = match reg {
-                    TEST => value == 0,
+                    TEST => value == 0 || (self.regs[CCCR] & TEST_MODE != 0 && value == LBCK),
                     DBTP => value & !0x9f_1fff == 0 && value & 15 <= (value >> 4) & 15,
                     TDCR => value & !0x7f7f == 0,
                     TSCC => value <= 1,
@@ -560,8 +568,13 @@ impl Controller {
         Ok(())
     }
 
+    fn internal_loopback(&self) -> bool {
+        self.regs[CCCR] & (MON | TEST_MODE) == (MON | TEST_MODE) && self.regs[TEST] & LBCK != 0
+    }
+
     fn pending(&self, ram: &[u8]) -> Result<Option<(u32, WireFrame)>, RegisterError> {
-        if self.recovery.tx_inhibited() || self.regs[CCCR] & MON != 0 {
+        if self.recovery.tx_inhibited() || (self.regs[CCCR] & MON != 0 && !self.internal_loopback())
+        {
             return Ok(None);
         }
         let dedicated = self.dedicated();
@@ -1000,6 +1013,26 @@ impl FdcanBank {
             .arbitrate(&mut self.ram, peer.as_ref(), true)?
             .map(CanFrame::try_from)
             .transpose()
+    }
+
+    /// Advance internal loopback (RM0468 §61.4.2: `CCCR.TEST = 1`, `TEST.LBCK = 1`,
+    /// `CCCR.MON = 1`) for one bus, delivering the highest-priority pending TX frame back
+    /// into its own RX filters. Returns `Ok(true)` when a frame was delivered.
+    pub fn pump_loopback(&mut self, bus: u8) -> Result<bool, RegisterError> {
+        let ctrl = &mut self.controllers[bus_index(bus)?];
+        if !ctrl.internal_loopback() || ctrl.recovery_reg(0x18) & 1 != 0 {
+            return Ok(false);
+        }
+        if !ctrl.listening() {
+            ctrl.observe(CanLevel::Recessive, 11);
+        }
+        let Some((index, frame)) = ctrl.pending(&self.ram)? else {
+            return Ok(false);
+        };
+        let filter = ctrl.prepare_rx(&self.ram, frame.id, false)?;
+        ctrl.complete_tx(index, &frame);
+        ctrl.receive(&mut self.ram, &frame, filter, None);
+        Ok(true)
     }
 
     /// Resolve an acknowledged standard or extended frame against an optional peer.

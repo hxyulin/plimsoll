@@ -101,14 +101,15 @@ fn standard_wins_against_an_extended_id_with_the_same_base() {
 #[test]
 fn extended_filters_apply_xidam_and_preserve_received_identifiers() {
     let mut dev = FdcanBank::default();
-    assert_eq!(dev.read32(B + 0x8c), Ok(0x1fff_ffff));
+    assert_eq!(dev.read32(B + 0x90), Ok(0x1fff_ffff));
+    assert_eq!(dev.read32(B + 0x8c), Err(RegisterError::Access));
     configure(
         &mut dev,
         B,
         &[
             (0x80, 8),
             (0x88, 0x0006_0200),
-            (0x8c, 0x1eff_ffff),
+            (0x90, 0x1eff_ffff),
             (0xa0, 0x0004_0400),
             (0xb0, 0x0002_0600),
         ],
@@ -513,4 +514,36 @@ fn collisions_and_bad_receive_layouts_leave_pending_transmissions_armed() {
     assert_eq!(b.read32(B + 0xcc), Ok(1));
     assert_eq!(a.read32(B + 0xa4).unwrap() & 127, 0);
     assert_eq!(c.read32(B + 0xa4).unwrap() & 127, 0);
+}
+
+#[test]
+fn internal_loopback_delivers_extended_and_fd_frames_without_external_peers() {
+    let mut dev = FdcanBank::default();
+    // Enter INIT + CCE first, then enable FDOE + BRSE + TEST + MON and TEST.LBCK.
+    dev.write32(B + 0x18, 3).unwrap();
+    dev.write32(B + 0x18, 0x3a3).unwrap();
+    dev.write32(B + 0x10, 0x10).unwrap();
+    dev.write32(B + 0x80, 0).unwrap(); // GFC: accept non-matching std/ext into FIFO0
+    dev.write32(B + 0xa0, 0x0002_0100).unwrap(); // RXF0C: 2 elements at 0x100
+    dev.write32(B + 0xbc, 0x0000_0007).unwrap(); // RXESC: 64-byte FIFO0
+    dev.write32(B + 0xc0, 0x0100_0200).unwrap(); // TXBC: 1 FIFO element at 0x200
+    dev.write32(B + 0xc8, 0x0000_0007).unwrap(); // TXESC: 64-byte TX buffer
+    dev.write32(B + 0x18, 0x3a0).unwrap(); // leave INIT with FDOE|BRSE|TEST|MON
+
+    // Extended 29-bit FD+BRS frame (12 bytes, DLC=9).
+    dev.write32(RAM + 0x200, (1 << 30) | 0x1abc_def5).unwrap();
+    dev.write32(RAM + 0x204, (1 << 21) | (1 << 20) | (9 << 16))
+        .unwrap();
+    dev.write32(RAM + 0x208, 0x1122_3344).unwrap();
+    dev.write32(RAM + 0x20c, 0x5566_7788).unwrap();
+    dev.write32(RAM + 0x210, 0x99aa_bbcc).unwrap();
+    dev.write32(B + 0xd0, 1).unwrap();
+
+    assert_eq!(dev.pump_loopback(1), Ok(true));
+    assert_eq!(dev.read32(B + 0xd8), Ok(1));
+    assert_eq!(dev.read32(B + 0xa4).unwrap() & 127, 1);
+    assert_eq!(dev.read32(RAM + 0x100), Ok((1 << 30) | 0x1abc_def5));
+    assert_eq!(dev.read32(RAM + 0x108), Ok(0x1122_3344));
+    assert_eq!(dev.read32(RAM + 0x10c), Ok(0x5566_7788));
+    assert_eq!(dev.read32(RAM + 0x110), Ok(0x99aa_bbcc));
 }

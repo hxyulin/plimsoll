@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "hw-diff"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+plimsoll = { path = "../../../crates/plimsoll" }
+keel-disasm = { path = "../../../../keel/crates/keel-disasm" }
+keel-thumb-interp = { path = "../../../../keel/crates/keel-thumb-interp" }

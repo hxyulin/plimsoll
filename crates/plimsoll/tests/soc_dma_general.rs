@@ -418,6 +418,7 @@ fn spi_and_adc_request_ids_route_peripheral_beats_on_both_dma_banks() {
         dma.receive_beat(9, adc1_dr, &[0x34, 0x12], &mut mem)
             .unwrap()
     );
+    assert_eq!(dma.read32(ISR).unwrap() & 0x30, 0x30); // NDTR=1 raises both HTIF and TCIF
     assert_eq!(mem.writes, [(RAM, 2)]);
     assert_eq!(&mem.bytes[..2], &[0x34, 0x12]);
 }

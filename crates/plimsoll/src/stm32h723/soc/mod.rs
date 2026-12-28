@@ -875,6 +875,11 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
         if self.active(USB) && self.rcc.usb_ker_hz() != 0 {
             self.usb.advance_us(elapsed_us)
         }
+        if self.active(CAN) {
+            for bus in 1..=3 {
+                let _ = self.fdcan.pump_loopback(bus);
+            }
+        }
         self.refresh_interrupts();
     }
 }

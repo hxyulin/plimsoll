@@ -96,7 +96,7 @@ fn check_other_models(name: &str, off: u32, value: Read) {
         "DMA1" | "DMAMUX1" | "FDCAN1" | "USART3" | "UART5"
             if (name != "DMAMUX1" || off < 32)
                 && (name != "DMA1" || off < 0x10 || (off - 0x10) % 24 != 16)
-                && (name != "FDCAN1" || !matches!(off, 0x8c | 0x94 | 0x98 | 0x9c)) =>
+                && (name != "FDCAN1" || !matches!(off, 0x90 | 0x94 | 0x98 | 0x9c)) =>
         {
             check(word(|b| Interrupts::default().read(addr, b)));
             if name == "DMA1" || name == "DMAMUX1" {

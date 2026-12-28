@@ -307,7 +307,8 @@ impl Stream {
     }
 
     fn flag_half_transfer(&mut self, before: u32) {
-        let half = self.count / 2;
+        // Verified on STM32H723VG Rev Z: NDTR = 1 raises both HTIF and TCIF (0x30).
+        let half = self.count.div_ceil(2);
         if before < half && half <= self.delivered() {
             self.flags |= HTIF;
         }

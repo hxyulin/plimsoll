@@ -128,6 +128,7 @@ checkout and check silicon, HAL or compiler agreement.
 | Command | Scope |
 | --- | --- |
 | `KEEL=/path/to/keel just hw-conformance` | [Hardware differential probe](probes/hw-conformance/README.md): 244 bare-metal observations verified bit-for-bit (244/244) on STM32H723VG Rev Z silicon |
+| `cd probes/hw-diff/host && cargo run --release -- all --ssh <host>` | [Full silicon differential suite & ISA fuzzer](probes/hw-diff/README.md): 158 deep peripheral observations (D-cache/DMA/NVIC/FDCAN loopback) + 2,560 randomized Cortex-M7 snippets verified bit-for-bit on STM32H723VG Rev Z |
 | `KEEL=/path/to/keel just embassy-peripherals` | [Embassy peripheral replay](probes/embassy-peripherals/README.md) for SPI, I2C, ADC1, PWM, EXTI, USB and IWDG with fault injection |
 | `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) with full duplex, cancellation, missed wakeups and DMA errors |
 | `KEEL=/path/to/keel just embassy-can` | [Embassy CAN replay](probes/embassy-can/README.md) with FIFO retries, recovery, FD and a missed setup notification |

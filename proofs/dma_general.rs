@@ -74,8 +74,9 @@ fn alternates<const FIRST: usize>() {
         expected[(bases[active] - RAM) as usize] = byte;
         assert_eq!(mem.bytes, expected);
         assert_eq!(dma.read32(CR + 4), Ok(1));
-        assert_eq!(dma.read32(ISR), Ok(0x20));
-        dma.write32(ISR + 8, 0x20).unwrap();
+        // Verified on STM32H723VG Rev Z: NDTR = 1 raises both HTIF and TCIF (0x30).
+        assert_eq!(dma.read32(ISR), Ok(0x30));
+        dma.write32(ISR + 8, 0x30).unwrap();
         active = inactive;
         assert_eq!(dma.read32(CR), Ok(dbm | (active as u32 * ct) | 1));
     }
