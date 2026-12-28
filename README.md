@@ -1,70 +1,107 @@
-# Plimsoll
+<h1 align="center">Plimsoll</h1>
+<p align="center">Deterministic STM32H723 peripheral and SoC models for testing firmware drivers.</p>
+<p align="center">
+  <a href="https://github.com/hxyulin/plimsoll/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/hxyulin/plimsoll/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.100.1 or newer" src="https://img.shields.io/badge/rustc-1.100.1%2B-dea584?logo=rust"></a>
+  <a href="crates/plimsoll/Cargo.toml"><img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-0-brightgreen"></a>
+  <a href="Cargo.toml"><img alt="Forbid unsafe code" src="https://img.shields.io/badge/unsafe-forbidden-brightgreen"></a>
+  <a href="proofs"><img alt="21 Kani proof suites" src="https://img.shields.io/badge/Kani_proofs-21_suites-blue"></a>
+</p>
+<p align="center">
+  <a href="crates/plimsoll/README.md">Device Library</a> ·
+  <a href="docs/soc.md">SoC Model</a> ·
+  <a href="docs/verification.md">Verification Plan</a> ·
+  <a href="probes">Driver Probes</a> ·
+  <a href="proofs">Kani Proofs</a>
+</p>
 
-Plimsoll is a Rust workspace for testing firmware drivers against independently specified device
-models. The first target is the STM32H723. The name comes from the load line on a ship.
+Plimsoll is a Rust workspace for verifying embedded drivers against independently specified
+device models. The first target is the STM32H723. The name comes from the load line on a ship.
 
-The [device library][devices] models GPIOD clock gating, reset and pin configuration, GPIO output,
-TIM2 counting, USART driver-enable timing, FDCAN transfers and recovery, interrupt arbitration,
-SysTick and full-duplex USART3 FIFOs with receive and transmit DMA. It has no external dependencies.
-Each model covers a documented subset of the peripheral. CPU execution, proofs and driver
-comparisons are optional.
+Each model in the [device library](crates/plimsoll/README.md) consumes explicit bus
+transactions, clocks and external events, and rejects unmodeled registers or states atomically
+before mutating state. The library has zero external dependencies and forbids `unsafe` code.
+CPU execution, Kani proofs, SVD audits and compiled driver replays are optional.
 
-## STM32H723 peripheral models
+```rust
+use plimsoll::stm32h723::{RegisterError, Stm32h723};
 
-| Model | Scope |
-|---|---|
-| [Spi](docs/serial-buses.md#spi), [I2c](docs/serial-buses.md#i2c-v2), [OctoSpi](docs/serial-buses.md#octospi) | Serial buses with external peers |
-| [UsbOtgHs](docs/usb.md) | Full-speed USB device transfers |
-| [PwmTimer](docs/pwm-iwdg.md#pwm-timers) | TIM1, TIM3, TIM5 and TIM12 waveforms and events |
-| [Iwdg](docs/pwm-iwdg.md#iwdg1) | IWDG1 reload windows and reset |
-| [Rcc](docs/system-peripherals.md#rcc-and-pwr) | RCC and PWR clock selection, gating and reset |
-| [Exti](docs/system-peripherals.md#exti-and-syscfg) | SYSCFG routing and GPIO edge interrupts |
-| [Adc1](docs/system-peripherals.md#adc1) | Regular conversions from explicit samples |
-| [RtcBackup](docs/system-peripherals.md#rtc-backup) | Protected backup words across system resets |
-| [Stm32h723](docs/soc.md) | Unified SoC bus: GPIO A–H, DMA1/2, 8 UARTs, FDCAN1–3 shared RAM, MPU/SCB/RNG/CRS/DBGMCU/OCTOSPIM/FLASH |
-| [Dcmi, Adc3, Wwdg1, CrcUnit, Bdma, RtcCalendar](docs/extra-peripherals.md) | Camera, 12-bit ADC3 internal channels, window watchdog, CRC, D3 BDMA and RTC calendar/tamper |
+const RCC_AHB4ENR: u32 = 0x5802_44e0;
+const GPIOD_MODER: u32 = 0x5802_0c00;
+const GPIOD_ODR: u32 = 0x5802_0c14;
+const GPIOD_BSRR: u32 = 0x5802_0c18;
 
-## Local checks
+fn main() -> Result<(), RegisterError> {
+    let mut soc = Stm32h723::default();
 
-With Rust available through rustup, run these commands from the repository root.
+    // Accessing GPIOD before RCC enables its clock fails without mutating state.
+    assert_eq!(soc.write32(GPIOD_MODER, 0xffff_fffd), Err(RegisterError::State));
+
+    // Enable GPIOD (AHB4ENR bit 3), set PD0 to push-pull output, and drive it high.
+    soc.write32(RCC_AHB4ENR, 1 << 3)?;
+    soc.write32(GPIOD_MODER, 0xffff_fffd)?;
+    soc.write32(GPIOD_BSRR, 1 << 0)?;
+    assert_eq!(soc.read32(GPIOD_ODR)?, 1 << 0);
+    Ok(())
+}
+```
+
+## What Plimsoll models
+
+Each peripheral covers a documented subset of ST's STM32H723 manuals (RM0468 Rev 3, DS13313
+Rev 5, ES0491 Rev 9 and PM0253 Rev 6).
+
+| Area | Models and scope |
+| --- | --- |
+| Unified SoC | [`Stm32h723`](docs/soc.md): GPIO A–H, DMA1/2 + DMAMUX1, 8 UARTs, FDCAN1–3 shared message RAM, RCC/PWR, SYSCFG/EXTI, MPU/SCB/FLASH/RNG/CRS/DBGMCU/OCTOSPIM |
+| Core and interrupts | [`Nvic`](docs/nvic.md), [`SysTick`](docs/systick.md), [`Interrupts`](crates/plimsoll/README.md#stm32h723-interrupt-delivery), [`Mpu`](docs/soc.md#startup-and-core-registers) subregion priority, `DCISW` tracking and DMA/D-cache coherency contracts |
+| Clocks, power and GPIO | [`Rcc`](docs/system-peripherals.md#rcc-and-pwr) PLL bounds, RM0468 Table 16 flash wait states and manual readiness; [`Exti`](docs/system-peripherals.md#exti-and-syscfg); [`GpioOutput` and `Gpiod`](crates/plimsoll/README.md#stm32h723-gpio-output); [`RtcBackup`](docs/system-peripherals.md#rtc-backup) |
+| Serial buses | [`Spi`](docs/serial-buses.md#spi) (simplex TX-only, `MODF`), [`I2c`](docs/serial-buses.md#i2c-v2) (`BERR`/`ARLO`, clock stretching, IRQ 31/32 split), [`OctoSpi`](docs/serial-buses.md#octospi), [`UsartTx`](crates/plimsoll/README.md#stm32h723-usart-driver-enable) (RS-485 DE timing), [`USART3`/`UART5`](docs/usart-rx.md) FIFOs with [`Dma1`](docs/dma.md) |
+| CAN and USB | [`Fdcan1`](docs/fdcan.md) and [`FdcanRecovery`](crates/plimsoll/README.md#stm32h723-fdcan-recovery) (classic/FD frames, TX ACK errors, BRS timestamps, bus-off); [`UsbOtgHs`](docs/usb.md) (FS device transfers, active-IN `TXFFLSH` protection) |
+| Timers and watchdogs | [`Tim2`](crates/plimsoll/README.md#stm32h723-tim2), [`PwmTimer`](docs/pwm-iwdg.md#pwm-timers) (TIM1, TIM3, TIM5 and TIM12 waveforms, MOE, preload and DMA), [`Iwdg`](docs/pwm-iwdg.md#iwdg1) and [`Wwdg1`](docs/extra-peripherals.md#wwdg1) |
+| Analog, camera and D3 | [`Adc1`](docs/system-peripherals.md#adc1), [`Adc3`](docs/extra-peripherals.md#adc3) (12-bit internal channels), [`Dcmi`](docs/extra-peripherals.md#dcmi), [`CrcUnit`](docs/extra-peripherals.md#crc), [`Bdma`](docs/extra-peripherals.md#bdma-and-dmamux2) and [`RtcCalendar`](docs/extra-peripherals.md#rtc-and-tamper) |
+
+## Getting started
+
+Plimsoll pins Rust `1.100.1` in [rust-toolchain.toml](rust-toolchain.toml) and commits
+[Cargo.lock](Cargo.lock). The host workspace needs no board, vendor SDK, firmware repository or
+CPU interpreter.
 
 ```sh
 cargo test --locked --workspace
 sh ci/check.sh
 ```
 
-The check script runs formatting, Clippy, tests, a release build, documentation and a dependency
-report. The host build needs no board, vendor SDK, firmware repository or CPU interpreter.
-The repository pins the compiler and commits the lockfile.
+`ci/check.sh` runs formatting, Clippy with warnings denied, all workspace tests, a release build
+with overflow checks enabled, rustdoc with warnings denied and a dependency check. With
+[Just](https://github.com/casey/just), run `just test`, `just fmt` or `just ci`. Optional
+repository hooks run with `prek run --all-files`.
 
-If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository checks run with
-`prek run --all-files`.
+## Verification
 
-## Verification checks
+### Host and specification checks
 
 | Command | Scope |
-|---|---|
-| `just test` | Peripheral register and interrupt integration tests |
-| `KEEL=/path/to/keel just interrupts` | [CMSIS guest](probes/interrupts/README.md) with relocated vectors, nested handlers and DMA fault recovery |
-| `just prove-nvic` | [NVIC](docs/nvic.md) preemption and return for DMA and SysTick under all priority groupings |
-| `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
-| `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order, overrun, DMA cancellation and concurrent transmission |
-| `KEEL=/path/to/keel just embassy-can` | [Embassy CAN replay](probes/embassy-can/README.md) with FIFO retries, recovery, FD and a missed setup notification |
-| `KEEL=/path/to/keel just embassy-peripherals` | [Embassy peripheral replay](probes/embassy-peripherals/README.md) for SPI, I2C, ADC1, PWM, EXTI, USB and IWDG with fault injection |
-| `just svd-audit` | [SVD/metapac audit](probes/svd-audit/README.md) of 52 peripheral bases, 728 offsets, 576 RCC bits, NVIC IRQs and DMAMUX routes |
-| `KEEL=/path/to/keel just hw-conformance` | [Hardware differential probe](probes/hw-conformance/README.md) with 240 bare-metal observations ready to flash and `--diff` on silicon |
-| `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) including full duplex, cancellation, missed wakeups and DMA errors |
-| `just prove-dma` | [DMA1](docs/dma.md) receive blocks, bus errors and stream isolation |
-| `cargo test --locked --test gpio` | Register behavior, byte lanes, conflict priority and rejected accesses |
-| `just prove-gpio` | All initial latch values, all 32-bit set/reset words and every pin, using standalone Kani |
+| --- | --- |
+| `just test` | All peripheral register, SoC and interrupt integration tests |
+| `cargo test --locked --test gpio` | GPIO byte lanes, conflict priority and rejected accesses |
+| `just svd-audit` | [SVD and metapac audit](probes/svd-audit/README.md) of 52 peripheral bases, 728 register offsets, 576 RCC bits, NVIC vectors and DMAMUX routes |
+
+### Formal proofs (Kani)
+
+Twenty-one standalone proof files (41 harnesses) check peripheral invariants over symbolic
+domains without building a guest image.
+
+| Command | Property checked |
+| --- | --- |
+| `just prove-gpio` | All initial latch values, all 32-bit BSRR words and every pin |
 | `just prove-gpiod` | Clock delay, preload, output type and reset for every GPIOD pin |
-| `KEEL=/path/to/keel just hal-gpio-startup` | [ST HAL startup](probes/st-gpio-startup/README.md) from a gated clock through reset and pin configuration |
-| `KEEL=/path/to/keel just hal-gpio` | The STM32CubeH7 GPIO driver at two optimization levels, starting from every latch value |
-| `KEEL=/path/to/keel just embassy-gpio` | Embassy Flex operations starting from every latch value |
-| `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-thumb` | Compare one fixed-width Rust function with rustc and Flux plus Keel |
-| `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-gpio-startup` | [Rust startup](probes/flux-gpio-startup/README.md) with Flux and rustc on the same GPIOD model |
-| `just prove-tim2` | One unprescaled counter step, overflow and channel 1 compare across the full register range |
-| `just prove-usart` | Every TX and DE sample for a single byte or two contiguous bytes |
+| `just prove-nvic` | [NVIC](docs/nvic.md) preemption and return for DMA and SysTick across priority groupings |
+| `just prove-systick` | [SysTick](docs/systick.md) counter transition and reload period across the 24-bit range |
+| `just prove-dma` | [DMA1](docs/dma.md) receive blocks, bus errors and stream isolation |
+| `just prove-tim2` | One unprescaled TIM2 step, overflow and channel 1 compare across the full 32-bit range |
+| `just prove-usart` | Every TX and DE sample for one or two contiguous 8N1 bytes |
+| `just prove-usart-rx` | [USART3](docs/usart-rx.md) FIFO order, overrun, DMA cancellation and concurrent transmission |
 | `just prove-fdcan` | [FDCAN1](docs/fdcan.md) interrupted recovery and FIFO request preservation across INIT |
 | `just prove-rcc` | [RCC](docs/system-peripherals.md#rcc-and-pwr) PLL locks, Table 16 flash wait states and manual readiness |
 | `just prove-exti` | [EXTI](docs/system-peripherals.md#exti-and-syscfg) Table 144 masked-edge non-latching and IRQ routing |
@@ -72,54 +109,88 @@ If you use Just, run `just test`, `just fmt` or `just ci`. Optional repository c
 | `just prove-rtc-backup` | [RTC backup](docs/system-peripherals.md#rtc-backup) DBP write gating and reset retention across all 32 words |
 | `just prove-pwm-timer` | [PWM timers](docs/pwm-iwdg.md#pwm-timers) TIM1 MOE output gating, UG preload and single-edge updates |
 | `just prove-adc` | [ADC1](docs/system-peripherals.md#adc1) PCSEL preselection, resolution extraction and atomic busy writes |
-| `just prove-spi` | [SPI](docs/serial-buses.md#spi) MODF teardown and simplex TX-only transfers |
-| `just prove-i2c` | [I2C](docs/serial-buses.md#i2c-v2) BUSY/ARLO, BERR, clock stretching and atomic CR2 rejection |
+| `just prove-spi` | [SPI](docs/serial-buses.md#spi) `MODF` teardown and simplex TX-only transfers |
+| `just prove-i2c` | [I2C](docs/serial-buses.md#i2c-v2) `BUSY`/`ARLO`, `BERR`, clock stretching and atomic `CR2` rejection |
 | `just prove-mpu-cache` | [MPU and SCB](docs/soc.md#startup-and-core-registers) subregion priority and DMA/D-cache coherency hazards |
-| `just prove-usb-flush` | [USB OTG_HS](docs/usb.md) active-IN TXFFLSH protection and multi-packet bounds |
-| `just prove-wwdg` | [WWDG1](docs/extra-peripherals.md) exact timeout and early-refresh window reset boundaries |
-| `just prove-crc` | [CRC](docs/extra-peripherals.md) bitwise agreement across polynomial widths and reversal modes |
-| `KEEL=/path/to/keel just rattle-x86` | Compare ADD, ADC and SBB effects against Rattle's scalar operations |
+| `just prove-usb-flush` | [USB OTG_HS](docs/usb.md) active-IN `TXFFLSH` protection and multi-packet bounds |
+| `just prove-wwdg` | [WWDG1](docs/extra-peripherals.md#wwdg1) exact timeout and early-refresh window reset boundaries |
+| `just prove-crc` | [CRC](docs/extra-peripherals.md#crc) bitwise agreement across polynomial widths and reversal modes |
 
-The [ST HAL probe](probes/st-gpio/README.md) and [interrupt replay](probes/interrupts/README.md)
-use Arm GNU GCC. The interrupt replay requires [Keel with SysTick and PendSV][interrupt-keel].
-The [Embassy GPIO](probes/embassy-gpio/README.md) and [USART](probes/embassy-usart/README.md)
-probes use stock Rust. The USART replay also needs Thumb MOV to PC. These probes need a local
-[Keel](https://github.com/hxyulin/keel) checkout. The [compiler comparison][compiler] also
-needs a compatible Flux checkout. The [Rattle comparison](probes/rattle-x86/README.md) uses
-Lean and a Keel release binary. The default CI job only needs the host Rust toolchain.
+### Driver, compiler and hardware probes
 
-The original probes used [Keel at `810ca78e6`][tested]. The GPIOD startup, ST output,
-Embassy output and Flux comparisons also passed with
+These optional probes execute compiled ARM guests on a local [Keel](https://github.com/hxyulin/keel)
+checkout and check silicon, HAL or compiler agreement.
+
+| Command | Scope |
+| --- | --- |
+| `KEEL=/path/to/keel just hw-conformance` | [Hardware differential probe](probes/hw-conformance/README.md) with 240 bare-metal observations ready to flash and `--diff` on physical silicon |
+| `KEEL=/path/to/keel just embassy-peripherals` | [Embassy peripheral replay](probes/embassy-peripherals/README.md) for SPI, I2C, ADC1, PWM, EXTI, USB and IWDG with fault injection |
+| `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) with full duplex, cancellation, missed wakeups and DMA errors |
+| `KEEL=/path/to/keel just embassy-can` | [Embassy CAN replay](probes/embassy-can/README.md) with FIFO retries, recovery, FD and a missed setup notification |
+| `KEEL=/path/to/keel just embassy-gpio` | [Embassy Flex](probes/embassy-gpio/README.md) operations starting from every initial latch value |
+| `KEEL=/path/to/keel just hal-gpio` | [STM32CubeH7 GPIO](probes/st-gpio/README.md) at two optimization levels from every initial latch value |
+| `KEEL=/path/to/keel just hal-gpio-startup` | [ST HAL startup](probes/st-gpio-startup/README.md) from a gated clock through reset and pin configuration |
+| `KEEL=/path/to/keel just interrupts` | [CMSIS guest](probes/interrupts/README.md) with relocated vectors, nested handlers and DMA fault recovery |
+| `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-thumb` | [Compiler comparison](probes/flux-thumb/README.md) of one fixed-width Rust function with rustc and Flux |
+| `FLUX=/path/to/flux-lang KEEL=/path/to/keel just flux-gpio-startup` | [Rust startup](probes/flux-gpio-startup/README.md) with Flux and rustc on the same GPIOD model |
+| `KEEL=/path/to/keel just rattle-x86` | [x86 comparison](probes/rattle-x86/README.md) of `ADD`, `ADC` and `SBB` against Rattle's scalar definitions |
+
+The [ST HAL](probes/st-gpio/README.md) and [interrupt](probes/interrupts/README.md) probes use
+Arm GNU GCC. The interrupt replay requires [Keel with SysTick and PendSV][interrupt-keel]. The
+Embassy probes use stock Rust, and the USART replay also needs Thumb `MOV` to `PC`. The
+[Rattle comparison](probes/rattle-x86/README.md) uses Lean and a Keel release binary. The
+default CI job only needs the host Rust toolchain.
+
+The original probes used [Keel at `810ca78e6`][tested]. The GPIOD startup, ST output, Embassy
+output and Flux comparisons also passed with
 [Keel at `a58930cf9`](https://github.com/hxyulin/keel/commit/a58930cf91c02ed5762db50ade8cfb28018b474f).
 
-[compiler]: probes/flux-thumb/README.md
 [interrupt-keel]: https://github.com/hxyulin/keel/commit/0e74c156417248b8b985308ae88ecfbedaf295c3
 [tested]: https://github.com/hxyulin/keel/commit/810ca78e6911ea9c40bd75fcca0e38728866d376
 
-[devices]: crates/plimsoll/README.md
+## Driver findings reproduced
 
-## Driver bugs reproduced
+The Embassy probes reproduce each behavior below with unmodified `embassy-stm32 0.6.0` (and
+`embassy-usb-synopsys-otg 0.3.3`) in simulation. None has been confirmed on a board.
 
-The [Embassy USART replay](probes/embassy-usart/README.md) reproduces each of these with
-unmodified embassy-stm32 0.6.0 in simulation. None has been confirmed on a board.
-
-| Behavior in embassy-stm32 0.6.0 | Upstream |
-|---|---|
-| A pending DMA read polled before `flush()` clears TC and the flush never completes | Fixed by [#7412](https://github.com/embassy-rs/embassy/pull/7412) |
-| A framing error while `read_until_idle` starts leaves the read pending | Reproduced at [`81c866f`][embassy-main] |
-| An idle gap while `read_until_idle` starts is lost and two messages merge | Reproduced at [`81c866f`][embassy-main] |
-| A read after `Overrun` returns bytes from the old packet | Later versions not tested |
-| A failed DMA memory write panics in the interrupt handler | Same code at [`81c866f`][embassy-main] |
-| Status bits are copied into reserved interrupt-clear bits | Same code at [`81c866f`][embassy-main] |
+| Probe | Behavior reproduced | Upstream status |
+| --- | --- | --- |
+| [USART](probes/embassy-usart/README.md) | A pending DMA read polled before `flush()` clears `TC` and the flush never completes | Fixed by [#7412](https://github.com/embassy-rs/embassy/pull/7412) |
+| [USART](probes/embassy-usart/README.md) | A framing error while `read_until_idle` starts leaves the read pending | Reproduced at [`81c866f`][embassy-main] |
+| [USART](probes/embassy-usart/README.md) | An idle gap while `read_until_idle` starts is lost and two messages merge | Reproduced at [`81c866f`][embassy-main] |
+| [USART](probes/embassy-usart/README.md) | A read after `Overrun` returns bytes from the old packet | Later versions not tested |
+| [USART](probes/embassy-usart/README.md) | A failed DMA memory write panics in the interrupt handler | Same code at [`81c866f`][embassy-main] |
+| [USART](probes/embassy-usart/README.md) | Status bits are copied into reserved interrupt-clear bits | Same code at [`81c866f`][embassy-main] |
+| [Peripherals](probes/embassy-peripherals/README.md#spi1) | `Spi::new_blocking_txonly` keeps full duplex, latching `OVR` on long writes; init writes reserved `IFCR` bits | Reproduced at `0.6.0` |
+| [Peripherals](probes/embassy-peripherals/README.md#i2c1) | Early `BERR`/`ARLO` emits a redundant `STOP` after `PE` reset; held `BUSY` or SCL stretch polls indefinitely without `time` | Reproduced at `0.6.0` |
+| [Peripherals](probes/embassy-peripherals/README.md#otg_hs-with-the-internal-full-speed-phy) | Repeated IN enable flushes an active FIFO (`EPENA=1`); disable skips `INEPNE`/`EPDISD` waits; OUT rearm sets `CNAK` without `EPENA` | Reproduced at `0.3.3` |
 
 [embassy-main]: https://github.com/embassy-rs/embassy/commit/81c866f661da0733c8bd2dcdc169420f9256dc60
 
+## Documentation
+
+| Read | For |
+| --- | --- |
+| [Device library](crates/plimsoll/README.md) | Register maps, GPIO/GPIOD startup, TIM2, USART DE and FDCAN recovery |
+| [Verification plan](docs/verification.md) | How to add a device, compare drivers and bound what a passing check proves |
+| [SoC bus](docs/soc.md) | Unified `Stm32h723` memory map, pads, DMA, CAN banks, MPU and D-cache contracts |
+| [System peripherals](docs/system-peripherals.md) | RCC/PWR clock and flash-latency rules, EXTI/SYSCFG, ADC1 and RTC backup |
+| [Serial buses](docs/serial-buses.md) | SPI1–3, I2C v2 and OCTOSPI register contracts and fault injection |
+| [USART3 and UART5](docs/usart-rx.md) | Full-duplex FIFOs, overrun, idle detection and DMA interaction |
+| [DMA1](docs/dma.md) | Stream requests, bus grants, circular rings and transfer errors |
+| [FDCAN1](docs/fdcan.md) | Message RAM, classic/FD frames, TX ACK errors and recovery |
+| [USB OTG_HS](docs/usb.md) | Internal FS PHY device transfers, endpoint disabling and FIFO flush rules |
+| [PWM and IWDG](docs/pwm-iwdg.md) | TIM1/3/5/12 waveforms, dead-time/MOE gating and IWDG1 windows |
+| [Interrupts and SysTick](docs/nvic.md) | [NVIC](docs/nvic.md) priority arbitration and [SysTick](docs/systick.md) reload timing |
+| [Extra peripherals](docs/extra-peripherals.md) | DCMI, ADC3, WWDG1, CRC, BDMA/DMAMUX2 and RTC calendar/tamper |
+
+`cargo doc --workspace --no-deps --open` builds the API reference.
+
 ## How it fits together
 
-A register test supplies a documented sequence of reads, writes and external events.
-A CPU adapter can supply the same operations from a compiled guest. Both paths use the
-same device implementation. The expected observations come from the device specification.
+A register test supplies a documented sequence of reads, writes and external events. A CPU
+adapter supplies the same operations from a compiled guest. Both paths execute the same device
+implementation, and the expected observations come from the hardware specification.
 
-Start with the [device library](crates/plimsoll). The [verification plan](docs/verification.md)
-describes how to add a model, compare drivers and distinguish a simulated result from a
-hardware measurement.
+Start with the [device library](crates/plimsoll/README.md) and the
+[verification plan](docs/verification.md).
