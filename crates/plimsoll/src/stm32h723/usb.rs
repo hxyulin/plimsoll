@@ -10,12 +10,15 @@ const ENDPOINTS: usize = 9;
 // https://github.com/hathach/tinyusb/issues/1655
 const GHWCFG4: u32 = 0xe3f0_0030;
 const RXFLVL: u32 = 1 << 4;
+const GOUTNAKEFF: u32 = 1 << 7;
 const USBSUSP: u32 = 1 << 11;
 const WKUPINT: u32 = 1 << 31;
 const USBRST: u32 = 1 << 12;
 const ENUMDNE: u32 = 1 << 13;
 const IEPINT: u32 = 1 << 18;
 const OEPINT: u32 = 1 << 19;
+const SGONAK: u32 = 1 << 9;
+const CGONAK: u32 = 1 << 10;
 
 const ACTIVE: u32 = 1 << 15;
 const DATA1: u32 = 1 << 16;
@@ -182,6 +185,7 @@ pub struct UsbOtgHs {
     cid: u32,
     dcfg: u32,
     dctl: u32,
+    global_out_nak: bool,
     dsts: u32,
     diepmsk: u32,
     doepmsk: u32,
@@ -214,6 +218,7 @@ impl Default for UsbOtgHs {
             cid: 0x2300,
             dcfg: 0x0220_0000,
             dctl: 2,
+            global_out_nak: false,
             dsts: 0x10,
             diepmsk: 0,
             doepmsk: 0,
@@ -293,6 +298,7 @@ impl UsbOtgHs {
         self.frame_us = Some(0);
         self.send_sof = true;
         self.dcfg &= !(127 << 4);
+        self.global_out_nak = false;
         self.dsts = 3 << 1;
         self.rx.clear();
         self.payload_words = 0;
@@ -377,6 +383,9 @@ impl UsbOtgHs {
 
     fn gintsts(&self) -> u32 {
         let mut status = self.events | 0x0400_0020;
+        if self.global_out_nak {
+            status |= GOUTNAKEFF;
+        }
         if !self.rx.is_empty() {
             status |= RXFLVL;
         }
@@ -581,8 +590,14 @@ impl UsbOtgHs {
             0x800 if value & !0x0320_1ff3 == 0 && value & 3 == 3 => {
                 self.dcfg = value | 0x0020_0000;
             }
-            0x804 if value & !0x802 == 0 => {
-                self.dctl = value;
+            0x804 if value & !0x0e02 == 0 && value & (SGONAK | CGONAK) != (SGONAK | CGONAK) => {
+                // RM0468 §62.17.24: SGONAK (bit 9) and CGONAK (bit 10) are write-only strobes.
+                self.dctl = value & 0x802;
+                if value & SGONAK != 0 {
+                    self.global_out_nak = true;
+                } else if value & CGONAK != 0 {
+                    self.global_out_nak = false;
+                }
                 if value & 2 != 0 {
                     self.frame_us = None;
                 }
@@ -693,6 +708,9 @@ impl UsbOtgHs {
             self.tx[0].clear();
             (6, Some(4u32), 0)
         } else {
+            if self.global_out_nak {
+                return Err(State);
+            }
             let mps = ep.max_packet(n);
             if !ep.ready() || data.len() > mps {
                 return Err(State);

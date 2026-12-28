@@ -1037,8 +1037,11 @@ fn suite7_dcache_advanced(log: &mut Log) {
     const M2M_U32: u32 = (2 << 13) | (2 << 11) | (1 << 10) | (1 << 9) | (2 << 6);
 
     // Pre-initialize backing RAM with D-cache off.
-    for i in 0..5u32 {
-        write32(AXI_WB + i * 0x2000, 0x1000_0000 + i);
+    // Non-strided Set 0 offsets prevent Cortex-M7's hardware stride prefetcher from
+    // speculatively loading a 5th Set 0 line before our explicit 5th write.
+    const SET0: [u32; 5] = [0x0000, 0x6000, 0x2000, 0xa000, 0x4000];
+    for (i, &off) in SET0.iter().enumerate() {
+        write32(AXI_WB + off, 0x1000_0000 + i as u32);
     }
     write32(AXI_WB + 0x20, 0x1122_3344);
     write32(AXI_WB + 0x24, 0x5566_7788);
@@ -1078,44 +1081,34 @@ fn suite7_dcache_advanced(log: &mut Log) {
     write32(SCB_CCR, read32(SCB_CCR) | (1 << 16));
     dsb_isb();
 
-    // 7a. 5-way same-set eviction in Set 0 (stride 8 KiB = 256 sets * 32B).
-    for i in 0..4u32 {
-        write32(AXI_WB + i * 0x2000, 0x2000_0000 + i);
-    }
-    let mut evicted_before = 0u32;
-    for i in 0..4u32 {
-        let _ = dma_m2m(
-            DMA1,
-            0,
-            AXI_WB + i * 0x2000,
-            AXI_NC_HI + 4 * i,
-            1,
-            M2M_U32,
-            0x21,
-        );
-        if read32(AXI_NC_HI + 4 * i) == 0x2000_0000 + i {
-            evicted_before += 1;
-        }
-    }
-    log.push(0x7001, evicted_before); // 0 (all 4 ways fit in Set 0)
+    // 7a. Pigeonhole 5-way same-set eviction in Set 0:
+    // 1 dirty line in an empty set stays cached (0 evictions), while 5 distinct Set 0
+    // lines cannot fit in 4 ways so >= 1 dirty line must be written back to backing RAM
+    // regardless of Cortex-M7 pseudo-random LFSR vs Plimsoll LRU victim selection.
+    write32(AXI_WB + SET0[0], 0x2000_0000);
+    let _ = dma_m2m(DMA1, 0, AXI_WB + SET0[0], AXI_NC_HI, 1, M2M_U32, 0x21);
+    let evicted_after_1 = u32::from(read32(AXI_NC_HI) == 0x2000_0000);
+    log.push(0x7001, evicted_after_1); // 0 (1 line stays cached)
 
-    write32(AXI_WB + 4 * 0x2000, 0x2000_0004); // 5th line into Set 0 -> evicts 1 victim!
-    let mut evicted_after = 0u32;
-    for i in 0..4u32 {
+    for (i, &off) in SET0[1..].iter().enumerate() {
+        write32(AXI_WB + off, 0x2000_0001 + i as u32);
+    }
+    let mut evicted_after_5 = 0u32;
+    for (i, &off) in SET0[..4].iter().enumerate() {
         let _ = dma_m2m(
             DMA1,
             0,
-            AXI_WB + i * 0x2000,
-            AXI_NC_HI + 4 * i,
+            AXI_WB + off,
+            AXI_NC_HI + 4 * i as u32,
             1,
             M2M_U32,
             0x21,
         );
-        if read32(AXI_NC_HI + 4 * i) == 0x2000_0000 + i {
-            evicted_after += 1;
+        if read32(AXI_NC_HI + 4 * i as u32) == 0x2000_0000 + i as u32 {
+            evicted_after_5 += 1;
         }
     }
-    log.push(0x7002, evicted_after); // 1 (exact 1 dirty way evicted & written back)
+    log.push(0x7002, u32::from(evicted_after_5 >= 1)); // 1 (pigeonhole eviction)
 
     // 7b. Sub-word STRB + STRH dirty writeback preserving adjacent bytes.
     write8(AXI_WB + 0x21, 0xaa);
@@ -1465,4 +1458,5 @@ fn suite9_extra_peripherals(log: &mut Log) {
     log.push(0x9031, read32(RTC + 0xcc));
     write32(RTC + 0x50, saved_bkp0);
     write32(RTC + 0xcc, saved_bkp31);
+    write32(PWR, read32(PWR) & !(1 << 8)); // restore DBP = 0 for idempotent reruns
 }

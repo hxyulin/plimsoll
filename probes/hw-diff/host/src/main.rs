@@ -505,6 +505,7 @@ fn run_stream(
                                     input.basepri,
                                     &input.regs[..8]
                                 );
+                                println!("    in_fpu[0..16]={:08x?}", &input.fpu[..16]);
                                 for d in &diffs {
                                     println!("    {d}");
                                 }
@@ -589,8 +590,17 @@ fn real_main() -> Result<usize, String> {
         )?;
         let hdr = target.ensure_ready(&elf)?;
         println!(
-            "[hw-diff] connected to silicon ({} kHz SWD): IDC={:#010x} CPUID={:#010x} FLASH={} KiB seq={}",
-            cfg.speed_khz, hdr.chip_idcode, hdr.chip_cpuid, hdr.chip_flash_kb, hdr.seq
+            "[hw-diff] connected to silicon ({} kHz SWD, {}): IDC={:#010x} CPUID={:#010x} FLASH={} KiB seq={}",
+            cfg.speed_khz,
+            if target.using_mem_ap_bridge() {
+                "Verlet MEM-AP bridge"
+            } else {
+                "probe-rs CLI"
+            },
+            hdr.chip_idcode,
+            hdr.chip_cpuid,
+            hdr.chip_flash_kb,
+            hdr.seq
         );
         Some(target)
     };

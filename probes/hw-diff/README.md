@@ -1,9 +1,10 @@
 # STM32H723 hardware-vs-simulator differential suite & ISA fuzzer
 
 `hw-diff` runs a bare-metal mailbox guest once on a physical STM32H723 board over SWD
-(`probe-rs`, locally or via multiplexed `--ssh <host>` at 10 MHz SWD by default) and runs the
-exact same flash image under **Keel** (`keel-thumb-interp`) + **Plimsoll** (`Stm32h723` +
-`DataCache` + `Nvic` + `extra::{Bdma, Adc3, Wwdg1}`), comparing every output bit-for-bit.
+(using a persistent halt-free MEM-AP bridge built on Verlet's patched `probe-rs` fork at 10 MHz
+SWD, with automatic CLI `probe-rs` fallback) and runs the exact same flash image under **Keel**
+(`keel-thumb-interp`) + **Plimsoll** (`Stm32h723` + `DataCache` + `Nvic` +
+`extra::{Bdma, Adc3, Wwdg1}`), comparing every output bit-for-bit.
 
 ## What it verifies
 
@@ -40,11 +41,12 @@ exact same flash image under **Keel** (`keel-thumb-interp`) + **Plimsoll** (`Stm
 2. **High-Throughput Streaming Cortex-M7 ISA Fuzzer (`hw-diff stream` & `hw-diff isa`):**
    - Shares the `#![no_std]` crate `probes/hw-diff/gen` between host and bare-metal guest.
    - `hw-diff stream` sends a 16-byte `(seed, category, count)` descriptor once per 16,384-case
-     slice, generates and executes all snippets natively on Cortex-M7 silicon in ITCM, returns
-     2 KiB of 64-bit FNV-1a chunk digests (64 cases/chunk) while Keel computes the same chunks
-     in parallel across host CPU cores (~2,000+ end-to-end cases/s over 10 MHz CMSIS-DAP SWD),
-     and automatically bisects any differing chunk via `CMD_ISA_BATCH` for exact instruction
-     disassembly and register diffs.
+     slice, boosts STM32H723 SYSCLK to 400 MHz (VOS1 + PLL1P + L1 I-cache), generates and
+     executes all snippets natively on Cortex-M7 silicon in ITCM, returns 2 KiB of 64-bit FNV-1a
+     chunk digests (64 cases/chunk) over the persistent MEM-AP bridge while Keel computes the
+     same chunks in parallel across host CPU cores (**~40,000 end-to-end cases/s** over 10 MHz
+     CMSIS-DAP SWD), and automatically bisects any differing chunk via `CMD_ISA_BATCH` for exact
+     instruction disassembly and register diffs.
    - Covers 10 categories: `all`, `alu`, `dsp`, `fpu32`, `fpu64`, `mem`, `sys`, `fp-mode`
      (`FPSCR.RMode` `RN`/`RP`/`RM`/`RZ` with `VRINTR`/`VRINTX`/`VCVTR`, fixed-point `VCVT`,
      `VPUSH`/`VPOP`, `VLDMIA`/`VSTMIA`), `branch` (`TBB`/`TBH` with inline jump tables), and
@@ -53,15 +55,18 @@ exact same flash image under **Keel** (`keel-thumb-interp`) + **Plimsoll** (`Stm
 ## Usage
 
 ```sh
+# Build the persistent Verlet probe-rs MEM-AP bridge (optional, for ~40k cases/s + 30 ms periph):
+(cd probes/hw-diff/bridge && cargo build --release)
+
 cd probes/hw-diff/host
 cargo build --release
 
 # Offline sim-only smoke check (no board required):
 ./target/release/hw-diff all --sim-only --count 4096
 
-# Flash guest once and run all 10 peripheral suites + 32,768 streaming ISA checks over SSH:
+# Flash guest once and run all 10 peripheral suites + 131,072 streaming ISA checks over SSH:
 ./target/release/hw-diff flash --ssh metis --probe ef1a:74e5 --speed 10000 --chip STM32H723VG
-./target/release/hw-diff all   --ssh metis --probe ef1a:74e5 --speed 10000 --seed 1 --count 32768
+./target/release/hw-diff all   --ssh metis --probe ef1a:74e5 --speed 10000 --seed 1 --count 131072
 
 # Run specific peripheral suites or targeted ISA categories:
 ./target/release/hw-diff periph --ssh metis --probe ef1a:74e5 --suites dma-adv,dcache-adv,fdcan-tim,extra

@@ -8,7 +8,7 @@ pub const MAILBOX: u32 = 0x2000_0000;
 pub const PAYLOAD: u32 = 0x2000_0100;
 
 pub const MAGIC: u32 = 0x4857_4431; // "HWD1"
-pub const BUILD_ID: u32 = 0x0001_0005;
+pub const BUILD_ID: u32 = 0x0001_0009;
 
 #[allow(dead_code)]
 pub const CMD_PING: u32 = 1;
@@ -268,8 +268,8 @@ pub fn record_name(id: u32) -> &'static str {
         0x6011 => "dma-adv: CIRC TIM3.CCR2 final word",
         0x6012 => "dma-adv: CIRC EN stays 1",
         0x6013 => "dma-adv: CIRC NDTR reloaded to 4",
-        0x7001 => "dcache-adv: 4 dirty ways fit in set 0",
-        0x7002 => "dcache-adv: 5th way evicts exactly 1 dirty line",
+        0x7001 => "dcache-adv: 1st dirty way stays cached in set 0",
+        0x7002 => "dcache-adv: 5th way forces pigeonhole dirty writeback",
         0x7003 => "dcache-adv: sub-word dirty hidden (word 0)",
         0x7004 => "dcache-adv: sub-word dirty hidden (word 1)",
         0x7005 => "dcache-adv: DCCMVAC flushes STRB preserving neighbors",

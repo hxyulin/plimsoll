@@ -34,12 +34,112 @@ pub fn run_isa_batch(buf_addr: u32, count: u32, skip_crc: bool) -> (u32, u32) {
     (n, crc)
 }
 
+/// Temporarily boost STM32H723 SYSCLK from 64 MHz HSI to 400 MHz (VOS1 + PLL1P,
+/// HCLK = 200 MHz, 4 flash wait states) for maximum on-chip ISA fuzzing throughput.
+fn enter_turbo_400mhz() {
+    const RCC: u32 = 0x5802_4400;
+    const PWR: u32 = 0x5802_4800;
+    const FLASH_ACR: u32 = 0x5200_2000;
+
+    // Raise voltage scaling to VOS1 (PWR_D3CR.VOS = 3 << 14) and wait for VOSRDY (bit 13).
+    write32(PWR + 0x18, 3 << 14);
+    for _ in 0..200_000 {
+        if read32(PWR + 0x18) & (1 << 13) != 0 {
+            break;
+        }
+    }
+    // RM0468 Table 16: VOS1 at 200 MHz AXI requires 2 wait states; use 4 WS + WRHIGHFREQ=2
+    // for generous margin before switching SYSCLK.
+    write32(FLASH_ACR, (2 << 4) | 4);
+    dsb_isb();
+
+    // Ensure SYSCLK is on HSI (SW=0) before reconfiguring PLL1.
+    write32(RCC + 0x10, read32(RCC + 0x10) & !7);
+    for _ in 0..200_000 {
+        if (read32(RCC + 0x10) >> 3) & 7 == 0 {
+            break;
+        }
+    }
+    // Disable PLL1 and wait for PLL1RDY=0.
+    write32(RCC, read32(RCC) & !(1 << 24));
+    for _ in 0..200_000 {
+        if read32(RCC) & (1 << 25) == 0 {
+            break;
+        }
+    }
+
+    // HCLK = SYSCLK / 2 (200 MHz), APB1/2/3/4 = HCLK / 2 (100 MHz).
+    write32(RCC + 0x18, (4 << 4) | 8); // D1CFGR: D1PPRE=/2, HPRE=/2
+    write32(RCC + 0x1c, (4 << 8) | (4 << 4)); // D2CFGR: D2PPRE2=/2, D2PPRE1=/2
+    write32(RCC + 0x20, 4 << 4); // D3CFGR: D3PPRE=/2
+
+    // PLL1: HSI (64 MHz) / DIVM1=4 -> 16 MHz ref (RGE=3: 8..16 MHz),
+    // * DIVN1=50 (reg 49) -> 800 MHz VCO, / DIVP1=2 (reg 1) -> 400 MHz SYSCLK,
+    // / DIVQ1=16 (reg 15) -> 50 MHz.
+    write32(RCC + 0x28, 4 << 4); // PLLCKSELR: PLLSRC=HSI (0), DIVM1=4
+    write32(RCC + 0x2c, (1 << 17) | (1 << 16) | (3 << 2)); // PLLCFGR: DIVQ1EN|DIVP1EN|PLL1RGE=3
+    write32(RCC + 0x30, (15 << 16) | (1 << 9) | 49); // PLL1DIVR: Q=16, P=2, N=50
+    write32(RCC, read32(RCC) | (1 << 24)); // PLL1ON
+    for _ in 0..400_000 {
+        if read32(RCC) & (1 << 25) != 0 {
+            break;
+        }
+    }
+
+    // Switch SYSCLK to PLL1P (SW = 3) and wait for SWS = 3.
+    write32(RCC + 0x10, (read32(RCC + 0x10) & !7) | 3);
+    for _ in 0..200_000 {
+        if (read32(RCC + 0x10) >> 3) & 7 == 3 {
+            break;
+        }
+    }
+    // Enable L1 I-cache (ICIALLU + SCB_CCR.IC) so `hw-diff-gen` runs from 0-WS I-cache
+    // while ITCM snippets at 0x0000_0000 bypass I-cache cleanly.
+    write32(0xe000_ef50, 0);
+    dsb_isb();
+    write32(0xe000_ed14, read32(0xe000_ed14) | (1 << 17));
+    dsb_isb();
+}
+
+/// Restore deterministic 64 MHz HSI SYSCLK so peripheral suites keep identical clocks.
+fn exit_turbo_64mhz() {
+    const RCC: u32 = 0x5802_4400;
+    const FLASH_ACR: u32 = 0x5200_2000;
+
+    write32(0xe000_ed14, read32(0xe000_ed14) & !(1 << 17));
+    write32(0xe000_ef50, 0);
+    dsb_isb();
+
+    write32(RCC + 0x10, read32(RCC + 0x10) & !7); // SW = HSI
+    for _ in 0..200_000 {
+        if (read32(RCC + 0x10) >> 3) & 7 == 0 {
+            break;
+        }
+    }
+    write32(RCC + 0x18, 0);
+    write32(RCC + 0x1c, 0);
+    write32(RCC + 0x20, 0);
+    write32(RCC, read32(RCC) & !(1 << 24)); // PLL1OFF so suites configure their own 48 MHz PLL1Q
+    for _ in 0..200_000 {
+        if read32(RCC) & (1 << 25) == 0 {
+            break;
+        }
+    }
+    write32(FLASH_ACR, (2 << 4) | 1);
+    dsb_isb();
+}
+
 /// Generate and execute up to 16,384 deterministic ISA cases entirely on-chip, writing one
 /// 64-bit FNV-1a post-state digest per 64-case chunk into `buf_addr`.
 pub fn run_isa_stream(buf_addr: u32, seed: u64, category: u32, count: u32) -> (u32, u32) {
     let max_cases = (STREAM_CHUNK_SIZE * MAX_STREAM_CHUNKS) as u32;
     let total = count.min(max_cases);
     let num_chunks = total.div_ceil(STREAM_CHUNK_SIZE as u32);
+
+    let turbo = total >= 256;
+    if turbo {
+        enter_turbo_400mhz();
+    }
 
     for chunk in 0..num_chunks {
         let start = chunk * STREAM_CHUNK_SIZE as u32;
@@ -73,6 +173,10 @@ pub fn run_isa_stream(buf_addr: u32, seed: u64, category: u32, count: u32) -> (u
 
         write32(buf_addr + 8 * chunk, digest as u32);
         write32(buf_addr + 8 * chunk + 4, (digest >> 32) as u32);
+    }
+
+    if turbo {
+        exit_turbo_64mhz();
     }
 
     let crc = crate::crc32_mem(buf_addr, num_chunks * 8);

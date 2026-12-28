@@ -117,6 +117,40 @@ fn setup_completion_interrupt_waits_for_the_status_pop_and_every_mask() {
 }
 
 #[test]
+fn global_out_nak_gates_out_delivery_and_tears_down_active_out_endpoint() {
+    let mut usb = connected();
+    usb.write32(0xb30, (1 << 19) | 64).unwrap();
+    usb.write32(
+        0xb20,
+        (1 << 31) | (1 << 28) | (1 << 26) | (2 << 18) | (1 << 15) | 64,
+    )
+    .unwrap();
+    // SGONAK (bit 9) asserts GINTSTS.GOUTNAKEFF (bit 7) and blocks OUT packets.
+    usb.write32(0x804, 1 << 9).unwrap();
+    assert_eq!(usb.read32(0x804), Ok(0));
+    assert_eq!(usb.read32(0x14).unwrap() & (1 << 7), 1 << 7);
+    assert_eq!(usb.deliver_out(1, &[1, 2]), Err(State));
+    // RM0468 §62.15.6 OUT disable while global OUT NAK is effective.
+    usb.write32(0xb20, (1 << 30) | (1 << 27) | (2 << 18) | (1 << 15) | 64)
+        .unwrap();
+    assert_eq!(usb.read32(0xb20).unwrap() & (1 << 31), 0);
+    assert_eq!(usb.read32(0xb28).unwrap() & 2, 2);
+    usb.write32(0xb28, 2).unwrap();
+    // CGONAK (bit 10) releases GOUTNAKEFF and SD0PID resets DATA0 toggle.
+    usb.write32(0x804, 1 << 10).unwrap();
+    assert_eq!(usb.read32(0x14).unwrap() & (1 << 7), 0);
+    usb.write32(0xb30, (1 << 19) | 64).unwrap();
+    usb.write32(
+        0xb20,
+        (1 << 31) | (1 << 28) | (1 << 26) | (2 << 18) | (1 << 15) | 64,
+    )
+    .unwrap();
+    assert_eq!(usb.read32(0xb20).unwrap() & (1 << 16), 0);
+    usb.deliver_out(1, &[0x80, 1]).unwrap();
+    assert_eq!(usb.read32(0xb20).unwrap() & (1 << 16), 1 << 16);
+}
+
+#[test]
 fn short_out_packets_need_fifo_space_and_rearming_and_toggle_the_pid() {
     let mut usb = connected();
     usb.write32(0xb30, 0x80040).unwrap();

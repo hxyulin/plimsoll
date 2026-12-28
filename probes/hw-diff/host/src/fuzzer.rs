@@ -72,7 +72,7 @@ pub fn disassemble_snippet(code: &[u8], len: u32) -> String {
     while off < end {
         match decode(&code[off..end], off as u64) {
             Some(inst) => {
-                parts.push(format!("{off:02x}: {inst:?}"));
+                parts.push(format!("{off:02x}: {:?}", inst.operation()));
                 off += inst.len();
             }
             None => {
