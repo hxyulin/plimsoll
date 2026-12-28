@@ -7,24 +7,76 @@
 
 use core::arch::naked_asm;
 
-use crate::{
-    ACTIVE_CASE, FAULT_CFSR, FAULT_FLAG, IN_TEST, ITCM_SNIPPET, SAVED_SP, SCRATCH_MEM,
-    SCRATCH_STACK, dsb_isb, read32, write32,
+use hw_diff_gen::{
+    FNV_OFFSET_BASIS, ISA_CASE_SIZE, IsaCase, MAX_STREAM_CHUNKS, STREAM_CHUNK_SIZE, generate_case,
+    hash_case_post_state,
 };
 
-/// Size of one serialized `IsaCase` record in bytes (80 words).
-pub const ISA_CASE_SIZE: usize = 320;
+use crate::{
+    ACTIVE_CASE, FAULT_CFSR, FAULT_FLAG, IN_TEST, ITCM_SNIPPET, SAVED_SP, SCRATCH_MEM,
+    SCRATCH_STACK, STREAM_CASE_BUF, dsb_isb, read32, write32,
+};
+
 /// Maximum cases in one `CMD_ISA_BATCH` mailbox transfer.
 pub const MAX_ISA_CASES: usize = 64;
 
-pub fn run_isa_batch(buf_addr: u32, count: u32) -> (u32, u32) {
+pub fn run_isa_batch(buf_addr: u32, count: u32, skip_crc: bool) -> (u32, u32) {
     let n = count.min(MAX_ISA_CASES as u32);
     for i in 0..n {
         let case_addr = buf_addr + i * ISA_CASE_SIZE as u32;
         run_one_case(case_addr);
     }
-    let crc = crate::crc32_mem(buf_addr, n * ISA_CASE_SIZE as u32);
+    let crc = if skip_crc {
+        0
+    } else {
+        crate::crc32_mem(buf_addr, n * ISA_CASE_SIZE as u32)
+    };
     (n, crc)
+}
+
+/// Generate and execute up to 16,384 deterministic ISA cases entirely on-chip, writing one
+/// 64-bit FNV-1a post-state digest per 64-case chunk into `buf_addr`.
+pub fn run_isa_stream(buf_addr: u32, seed: u64, category: u32, count: u32) -> (u32, u32) {
+    let max_cases = (STREAM_CHUNK_SIZE * MAX_STREAM_CHUNKS) as u32;
+    let total = count.min(max_cases);
+    let num_chunks = total.div_ceil(STREAM_CHUNK_SIZE as u32);
+
+    for chunk in 0..num_chunks {
+        let start = chunk * STREAM_CHUNK_SIZE as u32;
+        let end = (start + STREAM_CHUNK_SIZE as u32).min(total);
+        let mut digest = FNV_OFFSET_BASIS;
+
+        for idx in start..end {
+            let input = generate_case(seed, category, idx);
+            let bytes = input.to_bytes();
+            for w in 0..(ISA_CASE_SIZE / 4) {
+                let off = 4 * w;
+                let word = u32::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
+                write32(STREAM_CASE_BUF + off as u32, word);
+            }
+            run_one_case(STREAM_CASE_BUF);
+
+            let mut out_bytes = [0u8; ISA_CASE_SIZE];
+            for w in 0..(ISA_CASE_SIZE / 4) {
+                let off = 4 * w;
+                let word = read32(STREAM_CASE_BUF + off as u32).to_le_bytes();
+                out_bytes[off..off + 4].copy_from_slice(&word);
+            }
+            let out = IsaCase::from_bytes(&out_bytes);
+            hash_case_post_state(&mut digest, &out);
+        }
+
+        write32(buf_addr + 8 * chunk, digest as u32);
+        write32(buf_addr + 8 * chunk + 4, (digest >> 32) as u32);
+    }
+
+    let crc = crate::crc32_mem(buf_addr, num_chunks * 8);
+    (num_chunks, crc)
 }
 
 fn run_one_case(case_addr: u32) {

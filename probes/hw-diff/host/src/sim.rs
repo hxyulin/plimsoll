@@ -1,9 +1,15 @@
 //! Keel + Plimsoll reference simulator running the exact same `guest.bin` image.
 
 use keel_thumb_interp::{Bus, Cpu, Fault};
-use plimsoll::stm32h723::{DataCache, DmaMemory, Exception, RegisterError, Stm32h723};
+use plimsoll::stm32h723::{
+    DataCache, DmaMemory, Exception, RegisterError, Stm32h723,
+    extra::{Adc3, Bdma, Wwdg1},
+};
 
-use crate::protocol::{BUILD_ID, MAGIC, MAILBOX, MailboxHeader, PAYLOAD, bytes_to_words, crc32};
+use crate::protocol::{
+    BUILD_ID, CMD_ISA_BATCH, ISA_CASE_SIZE, IsaCase, MAGIC, MAILBOX, MailboxHeader, PAYLOAD,
+    bytes_to_words, crc32,
+};
 
 const ITCM_BASE: u32 = 0x0000_0000;
 const ITCM_LEN: usize = 0x1_0000;
@@ -11,13 +17,16 @@ const FLASH_BASE: u32 = 0x0800_0000;
 const DTCM_BASE: u32 = 0x2000_0000;
 const DTCM_LEN: usize = 0x2_0000;
 const AXI_BASE: u32 = 0x2400_0000;
-const AXI_LEN: usize = 0x1_0000;
+const AXI_LEN: usize = 0x2_0000;
 const SRAM1_BASE: u32 = 0x3000_0000;
 const SRAM1_LEN: usize = 0x4000;
+const SRAM4_BASE: u32 = 0x3800_0000;
+const SRAM4_LEN: usize = 0x4000;
 
 struct BackingRam {
     axi: Vec<u8>,
     sram1: Vec<u8>,
+    sram4: [u8; SRAM4_LEN],
     dtcm: Vec<u8>,
 }
 
@@ -26,6 +35,7 @@ impl BackingRam {
         Self {
             axi: vec![0; AXI_LEN],
             sram1: vec![0; SRAM1_LEN],
+            sram4: [0; SRAM4_LEN],
             dtcm: vec![0; DTCM_LEN],
         }
     }
@@ -34,6 +44,7 @@ impl BackingRam {
         for (base, mem) in [
             (AXI_BASE, self.axi.as_slice()),
             (SRAM1_BASE, self.sram1.as_slice()),
+            (SRAM4_BASE, self.sram4.as_slice()),
             (DTCM_BASE, self.dtcm.as_slice()),
         ] {
             let off = addr.wrapping_sub(base) as usize;
@@ -48,6 +59,7 @@ impl BackingRam {
         for (base, mem) in [
             (AXI_BASE, self.axi.as_mut_slice()),
             (SRAM1_BASE, self.sram1.as_mut_slice()),
+            (SRAM4_BASE, self.sram4.as_mut_slice()),
             (DTCM_BASE, self.dtcm.as_mut_slice()),
         ] {
             let off = addr.wrapping_sub(base) as usize;
@@ -83,6 +95,9 @@ struct SimBoard {
     ram: BackingRam,
     soc: Stm32h723,
     cache: DataCache,
+    bdma: Bdma,
+    adc3: Adc3,
+    wwdg1: Wwdg1,
     cpacr: u32,
     shcsr: u32,
 }
@@ -95,31 +110,41 @@ impl SimBoard {
             ram: BackingRam::new(),
             soc: Stm32h723::default(),
             cache: DataCache::new(),
+            bdma: Bdma::default(),
+            adc3: Adc3::default(),
+            wwdg1: Wwdg1::default(),
             cpacr: 0,
             shcsr: 0,
         }
     }
 
-    fn fetch_slice(&self, pc: u32) -> Option<&[u8]> {
-        if let Some(off) = pc.checked_sub(FLASH_BASE) {
-            let i = off as usize;
-            if i < self.flash.len() {
-                return Some(&self.flash[i..]);
-            }
+    fn fetch_four(&self, pc: u32) -> Option<([u8; 4], usize)> {
+        let slice = if let Some(off) = pc.checked_sub(FLASH_BASE) {
+            self.flash.get(off as usize..)?
+        } else {
+            let off = pc.checked_sub(ITCM_BASE)?;
+            self.itcm.get(off as usize..)?
+        };
+        let n = slice.len().min(4);
+        if n < 2 {
+            return None;
         }
-        if let Some(off) = pc.checked_sub(ITCM_BASE) {
-            let i = off as usize;
-            if i < self.itcm.len() {
-                return Some(&self.itcm[i..]);
-            }
-        }
-        None
+        let mut out = [0u8; 4];
+        out[..n].copy_from_slice(&slice[..n]);
+        Some((out, n))
     }
 
     fn cacheable_ram(addr: u32, len: usize) -> bool {
         let end = addr.wrapping_add(len as u32);
         (addr >= AXI_BASE && end <= AXI_BASE + AXI_LEN as u32)
             || (addr >= SRAM1_BASE && end <= SRAM1_BASE + SRAM1_LEN as u32)
+            || (addr >= SRAM4_BASE && end <= SRAM4_BASE + SRAM4_LEN as u32)
+    }
+
+    fn pump_bdma(&mut self) {
+        for ch in 0..8u8 {
+            while self.bdma.memory_to_memory(ch, &mut self.ram.sram4).is_ok() {}
+        }
     }
 
     fn mmio_read(&mut self, addr: u32, dst: &mut [u8]) -> Result<(), RegisterError> {
@@ -142,6 +167,21 @@ impl SimBoard {
             }
             (0xe000_ed24, 4) => {
                 dst.copy_from_slice(&self.shcsr.to_le_bytes());
+                return Ok(());
+            }
+            (0x5802_5400..=0x5802_581c, 4) => {
+                let v = self.bdma.read32(addr)?;
+                dst.copy_from_slice(&v.to_le_bytes());
+                return Ok(());
+            }
+            (0x5802_6000..=0x5802_63ff, 4) => {
+                let v = self.adc3.read32(addr - 0x5802_6000)?;
+                dst.copy_from_slice(&v.to_le_bytes());
+                return Ok(());
+            }
+            (0x5000_3000..=0x5000_300c, 4) => {
+                let v = self.wwdg1.read32(addr - 0x5000_3000)?;
+                dst.copy_from_slice(&v.to_le_bytes());
                 return Ok(());
             }
             _ => {}
@@ -170,6 +210,32 @@ impl SimBoard {
                 let v = u32::from_le_bytes(src.try_into().unwrap());
                 self.soc.write32(addr, v)?;
                 self.cache.maintain(addr, v, &mut self.ram)?;
+                return Ok(());
+            }
+            (0x5802_4488, 4) => {
+                // RCC_AHB4RSTR: mirror BDMA (bit 21) and ADC3 (bit 24) resets to extra models.
+                let v = u32::from_le_bytes(src.try_into().unwrap());
+                if v & (1 << 21) != 0 {
+                    self.bdma = Bdma::default();
+                }
+                if v & (1 << 24) != 0 {
+                    self.adc3 = Adc3::default();
+                }
+            }
+            (0x5802_5400..=0x5802_581c, 4) => {
+                let v = u32::from_le_bytes(src.try_into().unwrap());
+                self.bdma.write32(addr, v)?;
+                self.pump_bdma();
+                return Ok(());
+            }
+            (0x5802_6000..=0x5802_63ff, 4) => {
+                let v = u32::from_le_bytes(src.try_into().unwrap());
+                self.adc3.write32(addr - 0x5802_6000, v)?;
+                return Ok(());
+            }
+            (0x5000_3000..=0x5000_300c, 4) => {
+                let v = u32::from_le_bytes(src.try_into().unwrap());
+                self.wwdg1.write32(addr - 0x5000_3000, v)?;
                 return Ok(());
             }
             _ => {}
@@ -356,14 +422,13 @@ impl SimRunner {
 
         let prev_ipsr = self.cpu.ipsr();
         let pc = self.cpu.pc();
-        let code = self
+        let (code, code_len) = self
             .board
-            .fetch_slice(pc)
-            .ok_or_else(|| format!("sim fetch out of bounds at {pc:#x}"))?
-            .to_vec();
+            .fetch_four(pc)
+            .ok_or_else(|| format!("sim fetch out of bounds at {pc:#x}"))?;
         let stop = self
             .cpu
-            .step_with_bus(&code, &mut self.board)
+            .step_with_bus(&code[..code_len], &mut self.board)
             .map_err(|e| format!("sim fault at pc={pc:#x}: {e:?}"))?;
         if let Some(bkpt) = stop {
             return Err(format!("sim hit unexpected bkpt #{bkpt} at pc={pc:#x}"));
@@ -384,6 +449,55 @@ impl SimRunner {
         Ok(())
     }
 
+    /// High-throughput ISA batch runner skipping per-instruction NVIC/DMA/CRC overhead.
+    pub fn exec_isa_batch_fast(&mut self, cases: &[IsaCase]) -> Result<Vec<IsaCase>, String> {
+        let pay_off = (PAYLOAD - DTCM_BASE) as usize;
+        for (i, c) in cases.iter().enumerate() {
+            let off = pay_off + i * ISA_CASE_SIZE;
+            self.board.ram.dtcm[off..off + ISA_CASE_SIZE].copy_from_slice(&c.to_bytes());
+        }
+        let before_seq = self.read_dtcm_u32(MAILBOX + 0x10);
+        self.write_dtcm_u32(MAILBOX + 8, cases.len() as u32);
+        self.write_dtcm_u32(MAILBOX + 12, 1); // skip guest CRC32
+        self.write_dtcm_u32(MAILBOX + 4, CMD_ISA_BATCH);
+
+        for _ in 1..=20_000_000u64 {
+            let pc = self.cpu.pc();
+            let (code, code_len) = self
+                .board
+                .fetch_four(pc)
+                .ok_or_else(|| format!("sim fetch out of bounds at {pc:#x}"))?;
+            let stop = self
+                .cpu
+                .step_with_bus(&code[..code_len], &mut self.board)
+                .map_err(|e| {
+                    format!(
+                        "sim fault at pc={pc:#x} bytes={:02x?}: {e:?}",
+                        &code[..code_len]
+                    )
+                })?;
+            if let Some(bkpt) = stop {
+                return Err(format!("sim hit unexpected bkpt #{bkpt} at pc={pc:#x}"));
+            }
+            if self.read_dtcm_u32(MAILBOX + 4) == 0
+                && self.read_dtcm_u32(MAILBOX + 0x10) != before_seq
+            {
+                let out_len = cases.len() * ISA_CASE_SIZE;
+                let out = &self.board.ram.dtcm[pay_off..pay_off + out_len];
+                return Ok(out
+                    .as_chunks::<ISA_CASE_SIZE>()
+                    .0
+                    .iter()
+                    .map(|c| IsaCase::from_bytes(c))
+                    .collect());
+            }
+        }
+        Err(format!(
+            "sim fast ISA batch exceeded 20M instruction limit at pc={:#x}",
+            self.cpu.pc()
+        ))
+    }
+
     pub fn exec_command(
         &mut self,
         cmd: u32,
@@ -397,6 +511,7 @@ impl SimRunner {
         }
         let before_seq = self.read_dtcm_u32(MAILBOX + 0x10);
         self.write_dtcm_u32(MAILBOX + 8, arg0);
+        self.write_dtcm_u32(MAILBOX + 12, 0);
         self.write_dtcm_u32(MAILBOX + 4, cmd);
 
         for steps in 1..=20_000_000u64 {
@@ -405,6 +520,7 @@ impl SimRunner {
             if steps & 31 == 0 {
                 let _ = self.board.soc.pump_dma(&mut self.board.ram);
                 self.board.soc.advance_us(1);
+                let _ = self.board.wwdg1.advance_pclk_cycles(64);
             }
             if self.read_dtcm_u32(MAILBOX + 4) == 0
                 && self.read_dtcm_u32(MAILBOX + 0x10) != before_seq

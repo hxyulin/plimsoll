@@ -6,10 +6,15 @@ version = 4
 name = "hw-diff"
 version = "0.1.0"
 dependencies = [
+ "hw-diff-gen",
  "keel-disasm",
  "keel-thumb-interp",
  "plimsoll",
 ]
+
+[[package]]
+name = "hw-diff-gen"
+version = "0.1.0"
 
 [[package]]
 name = "keel-asm-ir"

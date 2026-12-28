@@ -1,11 +1,14 @@
 //! Wire protocol shared between `hw-diff` host and bare-metal STM32H723 guest.
 
+pub use hw_diff_gen::{
+    FNV_OFFSET_BASIS, ISA_CASE_SIZE, IsaCase, MAX_STREAM_CHUNKS, STREAM_CHUNK_SIZE,
+};
+
 pub const MAILBOX: u32 = 0x2000_0000;
 pub const PAYLOAD: u32 = 0x2000_0100;
-pub const SCRATCH_MEM: u32 = 0x2001_0000;
 
 pub const MAGIC: u32 = 0x4857_4431; // "HWD1"
-pub const BUILD_ID: u32 = 0x0001_0001;
+pub const BUILD_ID: u32 = 0x0001_0005;
 
 #[allow(dead_code)]
 pub const CMD_PING: u32 = 1;
@@ -13,8 +16,8 @@ pub const CMD_ISA_BATCH: u32 = 2;
 pub const CMD_PERIPH_SUITE: u32 = 3;
 #[allow(dead_code)]
 pub const CMD_MEM_SCRIPT: u32 = 4;
+pub const CMD_ISA_STREAM: u32 = 5;
 
-pub const ISA_CASE_SIZE: usize = 320;
 pub const MAX_ISA_CASES: usize = 64;
 
 pub const SUITE_RESET: u32 = 1 << 0;
@@ -23,7 +26,11 @@ pub const SUITE_DMA: u32 = 1 << 2;
 pub const SUITE_NVIC: u32 = 1 << 3;
 pub const SUITE_FDCAN: u32 = 1 << 4;
 pub const SUITE_DEEP: u32 = 1 << 5;
-pub const SUITE_ALL: u32 = 0x3f;
+pub const SUITE_DMA_ADV: u32 = 1 << 6;
+pub const SUITE_DCACHE_ADV: u32 = 1 << 7;
+pub const SUITE_FDCAN_TIM: u32 = 1 << 8;
+pub const SUITE_EXTRA: u32 = 1 << 9;
+pub const SUITE_ALL: u32 = 0x3ff;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailboxHeader {
@@ -60,82 +67,6 @@ impl MailboxHeader {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IsaCase {
-    pub code: [u8; 32],
-    pub code_len: u32,
-    pub fault_status: u32,
-    pub fault_cfsr: u32,
-    pub apsr: u32,
-    pub fpscr: u32,
-    pub regs: [u32; 13],
-    pub fpu: [u32; 32],
-    pub mem: [u8; 64],
-    pub basepri: u32,
-    pub faultmask: u32,
-}
-
-impl Default for IsaCase {
-    fn default() -> Self {
-        Self {
-            code: [0; 32],
-            code_len: 0,
-            fault_status: 0,
-            fault_cfsr: 0,
-            apsr: 0,
-            fpscr: 0,
-            regs: [0; 13],
-            fpu: [0; 32],
-            mem: [0; 64],
-            basepri: 0,
-            faultmask: 0,
-        }
-    }
-}
-
-impl IsaCase {
-    pub fn to_bytes(&self) -> [u8; ISA_CASE_SIZE] {
-        let mut out = [0u8; ISA_CASE_SIZE];
-        out[0..32].copy_from_slice(&self.code);
-        out[32..36].copy_from_slice(&self.code_len.to_le_bytes());
-        out[36..40].copy_from_slice(&self.fault_status.to_le_bytes());
-        out[40..44].copy_from_slice(&self.fault_cfsr.to_le_bytes());
-        out[44..48].copy_from_slice(&self.apsr.to_le_bytes());
-        out[48..52].copy_from_slice(&self.fpscr.to_le_bytes());
-        for (i, &r) in self.regs.iter().enumerate() {
-            out[52 + 4 * i..56 + 4 * i].copy_from_slice(&r.to_le_bytes());
-        }
-        for (i, &s) in self.fpu.iter().enumerate() {
-            out[104 + 4 * i..108 + 4 * i].copy_from_slice(&s.to_le_bytes());
-        }
-        out[232..296].copy_from_slice(&self.mem);
-        out[296..300].copy_from_slice(&self.basepri.to_le_bytes());
-        out[300..304].copy_from_slice(&self.faultmask.to_le_bytes());
-        out
-    }
-
-    pub fn from_bytes(b: &[u8]) -> Self {
-        let u = |off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-        let mut c = Self::default();
-        c.code.copy_from_slice(&b[0..32]);
-        c.code_len = u(32);
-        c.fault_status = u(36);
-        c.fault_cfsr = u(40);
-        c.apsr = u(44);
-        c.fpscr = u(48);
-        for (i, reg) in c.regs.iter_mut().enumerate() {
-            *reg = u(52 + 4 * i);
-        }
-        for (i, fp) in c.fpu.iter_mut().enumerate() {
-            *fp = u(104 + 4 * i);
-        }
-        c.mem.copy_from_slice(&b[232..296]);
-        c.basepri = u(296);
-        c.faultmask = u(300);
-        c
-    }
-}
-
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &b in bytes {
@@ -168,6 +99,15 @@ pub fn decode_records(bytes: &[u8]) -> Vec<(u32, u32)> {
                 u32::from_le_bytes(c[4..8].try_into().unwrap()),
             )
         })
+        .collect()
+}
+
+pub fn decode_digests(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect()
 }
 
@@ -318,6 +258,72 @@ pub fn record_name(id: u32) -> &'static str {
         0x5053 => "deep: ADC1 DIFSEL",
         0x5060 => "deep: RNG keyed HTCR",
         0x5070 => "deep: USB GHWCFG4",
+        0x6001 => "dma-adv: DBM TIM3_UP first TCIF4",
+        0x6002 => "dma-adv: DBM CT flipped to M1AR",
+        0x6003 => "dma-adv: DBM TIM3.CCR2 after buf0",
+        0x6004 => "dma-adv: DBM TIM3_UP second TCIF4",
+        0x6005 => "dma-adv: DBM CT flipped back to M0AR",
+        0x6006 => "dma-adv: DBM TIM3.CCR2 after buf1",
+        0x6010 => "dma-adv: CIRC TIM3_CH2 HTIF5|TCIF5",
+        0x6011 => "dma-adv: CIRC TIM3.CCR2 final word",
+        0x6012 => "dma-adv: CIRC EN stays 1",
+        0x6013 => "dma-adv: CIRC NDTR reloaded to 4",
+        0x7001 => "dcache-adv: 4 dirty ways fit in set 0",
+        0x7002 => "dcache-adv: 5th way evicts exactly 1 dirty line",
+        0x7003 => "dcache-adv: sub-word dirty hidden (word 0)",
+        0x7004 => "dcache-adv: sub-word dirty hidden (word 1)",
+        0x7005 => "dcache-adv: DCCMVAC flushes STRB preserving neighbors",
+        0x7006 => "dcache-adv: DCCMVAC flushes STRH preserving neighbors",
+        0x7007 => "dcache-adv: DCIMVAC discards dirty line (DMA view)",
+        0x7008 => "dcache-adv: DCIMVAC discards dirty line (CPU view)",
+        0x7009 => "dcache-adv: MPU SRD subregion 0 remains WB",
+        0x700a => "dcache-adv: MPU SRD disabled subregion 1 falls through to NC",
+        0x8001 => "fdcan-tim: TX FIFO first frame (slot 0 = 0x300)",
+        0x8002 => "fdcan-tim: TX FIFO second frame (slot 1 = 0x100)",
+        0x8003 => "fdcan-tim: TX Queue first frame (lowest ID = 0x100)",
+        0x8004 => "fdcan-tim: TX Queue second frame (higher ID = 0x300)",
+        0x8010 => "fdcan-tim: GFC rejects non-matching std frame",
+        0x8011 => "fdcan-tim: XIDAM masked ext ID accepted into FIFO1",
+        0x8012 => "fdcan-tim: XIDAM masked ext payload",
+        0x8013 => "fdcan-tim: HPMS SFEC=5 sets IR.HPM",
+        0x8014 => "fdcan-tim: HPMS MSI=2 BIDX=0 FIDX=0",
+        0x8015 => "fdcan-tim: blocking RX FIFO0 fill caps at 2",
+        0x8016 => "fdcan-tim: blocking RX FIFO0 overflow sets IR.RF0L",
+        0x8020 => "fdcan-tim: TIM1 CC1IF fires",
+        0x8021 => "fdcan-tim: TIM1 BDTR.MOE latched",
+        0x8022 => "fdcan-tim: TIM5 read16 low/high lanes",
+        0x8023 => "fdcan-tim: TIM5 write16 low zeroes high lane",
+        0x8024 => "fdcan-tim: TIM5 write16 high zeroes low lane",
+        0x8030 => "fdcan-tim: CRC MPEG-2 32-bit",
+        0x8031 => "fdcan-tim: CRC IDR preserved across RESET",
+        0x8032 => "fdcan-tim: CRC Ethernet/zlib check 0xcbf43926",
+        0x8033 => "fdcan-tim: CRC 16-bit CCITT",
+        0x8040 => "fdcan-tim: PendSV lazy FP handler ran",
+        0x8041 => "fdcan-tim: Thread s0 preserved across PendSV",
+        0x8042 => "fdcan-tim: Thread s1 preserved across PendSV",
+        0x8043 => "fdcan-tim: Thread s2 preserved across PendSV",
+        0x8044 => "fdcan-tim: Thread s3 preserved across PendSV",
+        0x9001 => "extra: DMAMUX2.C0CR readback",
+        0x9002 => "extra: BDMA ch0 u32 TCIF0",
+        0x9003 => "extra: BDMA ch0 u32 GIF|TCIF|HTIF",
+        0x9004 => "extra: BDMA ch0 CNDTR == 0",
+        0x9005 => "extra: BDMA ch0 u32 word 0",
+        0x9006 => "extra: BDMA ch0 u32 word 3",
+        0x9007 => "extra: BDMA ch1 u16 GIF|TCIF|HTIF",
+        0x9008 => "extra: BDMA ch1 u16 word 0",
+        0x9009 => "extra: BDMA ch1 u16 word 2",
+        0x9010 => "extra: ADC3 reset CR (DEEPPWD)",
+        0x9011 => "extra: ADC3 reset CFGR (JQDIS)",
+        0x9012 => "extra: ADC3 ADCAL completes",
+        0x9013 => "extra: ADC3 ADEN -> ADRDY",
+        0x9014 => "extra: ADC3 SQR1 readback",
+        0x9020 => "extra: WWDG1 reload CR=0x7f",
+        0x9021 => "extra: WWDG1 CFR=0x7f",
+        0x9022 => "extra: WWDG1 cleared SR=0",
+        0x9023 => "extra: WWDG1 CFR prescaler & window",
+        0x9024 => "extra: WWDG1 free-running counter fires EWIF with WDGA=0",
+        0x9030 => "extra: RTC BKP0R write/readback",
+        0x9031 => "extra: RTC BKP31R write/readback",
         _ => "unknown",
     }
 }

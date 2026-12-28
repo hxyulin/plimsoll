@@ -65,12 +65,16 @@ fn widths_registers_and_output_gates_depend_on_the_timer() {
 }
 
 #[test]
-fn tim5_preserves_halfword_lanes_and_full_width_periods() {
+fn tim5_halfword_reads_select_lanes_and_writes_zero_other_lane() {
     let mut t = PwmTimer::new(Tim5);
+    t.write32(0x40, 0xaabb_ccdd).unwrap();
+    assert_eq!(t.read16(0x40), Ok(0xccdd));
+    assert_eq!(t.read16(0x42), Ok(0xaabb));
     t.write16(0x42, 0x1234).unwrap();
-    t.write16(0x40, 0x5678).unwrap();
-    assert_eq!(t.read32(0x40), Ok(0x1234_5678));
+    assert_eq!(t.read32(0x40), Ok(0x1234_0000));
     assert_eq!(t.read16(0x42), Ok(0x1234));
+    t.write16(0x40, 0x5678).unwrap();
+    assert_eq!(t.read32(0x40), Ok(0x0000_5678));
     t.write16(0x28, 65535).unwrap();
     t.write16(0x14, 1).unwrap();
     t.write32(0, 1).unwrap();

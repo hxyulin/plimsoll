@@ -184,14 +184,12 @@ impl PwmTimer {
         self.kind == PwmTimerKind::Tim5 && matches!(offset, 0x26 | 0x2e | 0x36 | 0x3a | 0x3e | 0x42)
     }
 
-    /// Write a halfword, preserving the other lane of a 32-bit counter or compare.
+    /// Write a halfword. On STM32H723 APB1, 16-bit writes to TIM5's 32-bit registers
+    /// place the halfword in the addressed lane and zero the unwritten halfword.
     pub fn write16(&mut self, offset: u32, value: u16) -> Result<(), RegisterError> {
         let value = u32::from(value);
         if self.upper_lane(offset) {
-            let low = self.read32(offset - 2)? & 0xffff;
-            self.write32(offset - 2, low | value << 16)
-        } else if self.upper_lane(offset.wrapping_add(2)) {
-            self.write32(offset, self.read32(offset)? & 0xffff_0000 | value)
+            self.write32(offset - 2, value << 16)
         } else {
             self.write32(offset, value)
         }

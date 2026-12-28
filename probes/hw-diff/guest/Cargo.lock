@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "hw-diff-gen"
+version = "0.1.0"
+
+[[package]]
 name = "hw-diff-guest"
 version = "0.1.0"
+dependencies = [
+ "hw-diff-gen",
+]

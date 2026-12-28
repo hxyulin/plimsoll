@@ -14,10 +14,16 @@ pub struct HardwareTarget {
     ssh_ctl: Option<PathBuf>,
     probe: String,
     chip: String,
+    speed_khz: u32,
 }
 
 impl HardwareTarget {
-    pub fn new(ssh: Option<String>, probe: String, chip: String) -> Result<Self, String> {
+    pub fn new(
+        ssh: Option<String>,
+        probe: String,
+        chip: String,
+        speed_khz: u32,
+    ) -> Result<Self, String> {
         let ssh_ctl = if let Some(ref host) = ssh {
             let tmp = env::var("RAMTMP").unwrap_or_else(|_| "/tmp".into());
             let ctl = PathBuf::from(tmp).join(format!("hw-diff-ssh-{}.sock", std::process::id()));
@@ -47,6 +53,7 @@ impl HardwareTarget {
             ssh_ctl,
             probe,
             chip,
+            speed_khz,
         })
     }
 
@@ -86,6 +93,10 @@ impl HardwareTarget {
         }
         args.push("--chip".into());
         args.push(self.chip.clone());
+        if self.speed_khz > 0 {
+            args.push("--speed".into());
+            args.push(self.speed_khz.to_string());
+        }
         args
     }
 
@@ -268,7 +279,7 @@ impl HardwareTarget {
             if hdr.cmd == 0 && hdr.seq != before.seq {
                 break hdr;
             }
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(30) {
                 return Err(format!(
                     "hardware command {cmd} (arg0={arg0:#x}) timed out (seq={}, cmd={})",
                     hdr.seq, hdr.cmd

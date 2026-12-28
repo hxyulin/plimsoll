@@ -2,7 +2,7 @@
 
 use core::arch::asm;
 
-use crate::{NVIC_STATE, dsb_isb, read32, read64, write8, write16, write32, write64};
+use crate::{NVIC_STATE, dsb_isb, read16, read32, read64, write8, write16, write32, write64};
 
 const RCC: u32 = 0x5802_4400;
 const PWR: u32 = 0x5802_4800;
@@ -30,6 +30,11 @@ const FDCAN2: u32 = 0x4000_a400;
 const FDCAN3: u32 = 0x4000_d400;
 const CAN_RAM: u32 = 0x4000_ac00;
 const ADC1: u32 = 0x4002_2000;
+const ADC3: u32 = 0x5802_6000;
+const BDMA: u32 = 0x5802_5400;
+const DMAMUX2: u32 = 0x5802_5800;
+const WWDG1: u32 = 0x5000_3000;
+const RTC: u32 = 0x5800_4000;
 const RNG: u32 = 0x4802_1800;
 const USB: u32 = 0x4004_0000;
 const MPU: u32 = 0xe000_ed90;
@@ -51,7 +56,11 @@ const NVIC_STIR: u32 = 0xe000_ef00;
 
 const AXI_WB: u32 = 0x2400_0000;
 const AXI_NC: u32 = 0x2400_4000;
+const AXI_NC_HI: u32 = 0x2401_0000;
+const AXI_SRD_BASE: u32 = 0x2401_4000;
 const SRAM1_WT: u32 = 0x3000_0000;
+const SRAM4: u32 = 0x3800_0000;
+const PENDSV_FP_FLAG: u32 = NVIC_STATE + 0x90;
 
 struct Log {
     base: u32,
@@ -107,7 +116,8 @@ fn ensure_clocks() {
     // Enable peripheral clock gates.
     write32(RCC + 0xd8, (1 << 25) | (1 << 5) | 3); // USB1, ADC12, DMA1, DMA2
     write32(RCC + 0xdc, (1 << 29) | (1 << 6)); // SRAM1, RNG
-    write32(RCC + 0xe0, (1 << 19) | (1 << 3)); // CRC, GPIOD
+    write32(RCC + 0xe0, (1 << 24) | (1 << 21) | (1 << 19) | (1 << 3)); // ADC3, BDMA, CRC, GPIOD
+    write32(RCC + 0xe4, 1 << 6); // WWDG1
     write32(
         RCC + 0xe8,
         (1 << 21) | (1 << 20) | (1 << 18) | (1 << 17) | (1 << 15) | (1 << 14) | 0x4b,
@@ -138,6 +148,18 @@ pub fn run_periph_suites(buf_addr: u32, mask: u32) -> (u32, u32) {
     }
     if mask & (1 << 5) != 0 {
         suite5_deep_peripherals(&mut log);
+    }
+    if mask & (1 << 6) != 0 {
+        suite6_dma_advanced(&mut log);
+    }
+    if mask & (1 << 7) != 0 {
+        suite7_dcache_advanced(&mut log);
+    }
+    if mask & (1 << 8) != 0 {
+        suite8_fdcan_tim_crc_fp(&mut log);
+    }
+    if mask & (1 << 9) != 0 {
+        suite9_extra_peripherals(&mut log);
     }
     let crc = crate::crc32_mem(buf_addr, log.count * 8);
     (log.count, crc)
@@ -450,6 +472,24 @@ fn nvic_log_reset() {
 pub unsafe extern "C" fn irq_pendsv() {
     let va = read32(SCB_ICSR) & 0x1ff;
     nvic_log_push(0x0100_0000 | va);
+    if read32(PENDSV_FP_FLAG) != 0 {
+        write32(PENDSV_FP_FLAG, 2);
+        // SAFETY: Clobber caller-saved s0..s3 inside Handler mode to verify hardware lazy
+        // FP stacking preserves the interrupted Thread mode registers.
+        unsafe {
+            asm!(
+                "vmov s0, {a}",
+                "vmov s1, {b}",
+                "vmov s2, {c}",
+                "vmov s3, {d}",
+                a = in(reg) 0xdead_0000u32,
+                b = in(reg) 0xdead_0001u32,
+                c = in(reg) 0xdead_0002u32,
+                d = in(reg) 0xdead_0003u32,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
 }
 
 pub unsafe extern "C" fn irq_systick() {
@@ -887,4 +927,542 @@ fn suite5_deep_peripherals(log: &mut Log) {
     // 5h. USB GHWCFG4 + CSRST retention.
     write32(PWR + 0x0c, read32(PWR + 0x0c) | (1 << 24)); // USB33DEN
     log.push(0x5070, read32(USB + 0x50)); // 0xe3f0_0030
+}
+
+// ============================================================================
+// Suite 6: Hardware-triggered DMA1 DBM (double-buffer) & CIRC via live TIM3
+// ============================================================================
+fn suite6_dma_advanced(log: &mut Log) {
+    pulse_reset(0x80, 3); // DMA1/DMA2
+    pulse_reset(0x90, 2); // TIM3
+
+    // 6a. TIM3_UP (DMAMUX1 req 27) -> DMA1 Stream 4 Double-Buffer Mode (DBM=1).
+    let buf0 = AXI_NC + 0x300;
+    let buf1 = AXI_NC + 0x310;
+    write16(buf0 + 0, 0x0011);
+    write16(buf0 + 2, 0x0022);
+    write16(buf1 + 0, 0x0033);
+    write16(buf1 + 2, 0x0044);
+
+    // TIM3 at 64 MHz: PSC=63 (1 MHz), ARR=31 (32 us period -> plenty of margin for poll/stop).
+    write32(TIM3 + 0x28, 63);
+    write32(TIM3 + 0x2c, 31);
+    write32(TIM3 + 0x38, 0); // CCR2 = 0
+    write32(TIM3 + 0x18, 0x6000); // CH2 PWM1, no preload so CCR2 reflects immediately
+    write32(TIM3 + 0x14, 1); // UG loads PSC/ARR
+    write32(TIM3 + 0x10, 0); // clear SR
+    write32(TIM3 + 0x0c, 1 << 8); // DIER.UDE
+
+    let s4 = DMA1 + 0x10 + 0x18 * 4;
+    write32(DMA1 + 0x0c, 0x3d); // HIFCR clear stream 4
+    write32(DMAMUX1 + 4 * 4, 27); // req 27 = tim3_up
+    write32(s4 + 0x04, 2); // NDTR = 2 halfwords
+    write32(s4 + 0x08, TIM3 + 0x38); // PAR = TIM3_CCR2
+    write32(s4 + 0x0c, buf0); // M0AR
+    write32(s4 + 0x10, buf1); // M1AR
+    write32(s4 + 0x14, 0x21); // direct mode
+    // DBM | MINC | M2P (1<<6) | MSIZE=16 (1<<13) | PSIZE=16 (1<<11) | EN
+    let cr_dbm = (1 << 18) | (1 << 13) | (1 << 11) | (1 << 10) | (1 << 6) | 1;
+    write32(s4, cr_dbm);
+    write32(TIM3 + 0x00, 0x81); // ARPE | CEN
+
+    let tc1 = poll(DMA1 + 0x04, 1 << 5, 1 << 5, 500_000);
+    let ct1 = (read32(s4) >> 19) & 1;
+    let ccr_after_buf0 = read32(TIM3 + 0x38);
+    write32(DMA1 + 0x0c, 0x3d);
+
+    let tc2 = poll(DMA1 + 0x04, 1 << 5, 1 << 5, 500_000);
+    write32(TIM3 + 0x00, 0); // stop TIM3 immediately after 2nd buffer completes
+    let ct2 = (read32(s4) >> 19) & 1;
+    let ccr_after_buf1 = read32(TIM3 + 0x38);
+    write32(s4, 0);
+    let _ = poll(s4, 1, 0, 100_000);
+    write32(DMA1 + 0x0c, 0x3d);
+
+    log.push(0x6001, tc1); // 0x20
+    log.push(0x6002, ct1); // 1 (flipped to M1AR)
+    log.push(0x6003, ccr_after_buf0); // 0x22
+    log.push(0x6004, tc2); // 0x20
+    log.push(0x6005, ct2); // 0 (flipped back to M0AR)
+    log.push(0x6006, ccr_after_buf1); // 0x44
+
+    // 6b. TIM3_CH2 (DMAMUX1 req 24) -> DMA1 Stream 5 Circular Mode (CIRC=1).
+    pulse_reset(0x90, 2); // TIM3
+    let buf_c = AXI_NC + 0x320;
+    write16(buf_c + 0, 0x0006);
+    write16(buf_c + 2, 0x0007);
+    write16(buf_c + 4, 0x0008);
+    write16(buf_c + 6, 0x0009);
+
+    write32(TIM3 + 0x28, 63); // 1 MHz
+    write32(TIM3 + 0x2c, 31); // 32 us
+    write32(TIM3 + 0x38, 5); // initial CCR2 = 5 -> first match fires req 24
+    write32(TIM3 + 0x18, 0x6000);
+    write32(TIM3 + 0x14, 1);
+    write32(TIM3 + 0x10, 0);
+    write32(TIM3 + 0x0c, 1 << 10); // DIER.CC2DE
+
+    let s5 = DMA1 + 0x10 + 0x18 * 5;
+    write32(DMA1 + 0x0c, 0x3d << 6);
+    write32(DMAMUX1 + 4 * 5, 24); // req 24 = tim3_ch2
+    write32(s5 + 0x04, 4);
+    write32(s5 + 0x08, TIM3 + 0x38);
+    write32(s5 + 0x0c, buf_c);
+    write32(s5 + 0x14, 0x21);
+    let cr_circ = (1 << 13) | (1 << 11) | (1 << 10) | (1 << 8) | (1 << 6) | 1;
+    write32(s5, cr_circ);
+    write32(TIM3 + 0x00, 1); // CEN
+
+    let _ = poll(DMA1 + 0x04, 1 << 11, 1 << 11, 500_000); // TCIF5
+    write32(TIM3 + 0x00, 0); // stop TIM3 immediately
+    let hisr5 = (read32(DMA1 + 0x04) >> 6) & 0x30; // HTIF5 | TCIF5
+    let ccr_circ = read32(TIM3 + 0x38);
+    let en_circ = read32(s5) & 1;
+    let ndtr_circ = read32(s5 + 0x04);
+    write32(s5, 0);
+    let _ = poll(s5, 1, 0, 100_000);
+    write32(DMA1 + 0x0c, 0x3d << 6);
+
+    log.push(0x6010, hisr5); // 0x30
+    log.push(0x6011, ccr_circ); // 9
+    log.push(0x6012, en_circ); // 1 (stays enabled in CIRC)
+    log.push(0x6013, ndtr_circ); // 4 (reloaded)
+}
+
+// ============================================================================
+// Suite 7: Advanced L1 D-cache (5-way set eviction, STRB/STRH, dirty DCIMVAC, MPU SRD)
+// ============================================================================
+fn suite7_dcache_advanced(log: &mut Log) {
+    pulse_reset(0x80, 3);
+    const M2M_U32: u32 = (2 << 13) | (2 << 11) | (1 << 10) | (1 << 9) | (2 << 6);
+
+    // Pre-initialize backing RAM with D-cache off.
+    for i in 0..5u32 {
+        write32(AXI_WB + i * 0x2000, 0x1000_0000 + i);
+    }
+    write32(AXI_WB + 0x20, 0x1122_3344);
+    write32(AXI_WB + 0x24, 0x5566_7788);
+    write32(AXI_WB + 0x40, 0xaaaa_1111);
+    write32(AXI_SRD_BASE + 0x000, 0x0101_0101);
+    write32(AXI_SRD_BASE + 0x800, 0x0202_0202);
+    for i in 0..8u32 {
+        write32(AXI_NC_HI + 4 * i, 0);
+    }
+
+    // MPU regions:
+    //   R0: 0x2400_0000, 64 KiB, Normal WB-RWA (SIZE=15 -> 0x1f -> 0x030b_001f)
+    //   R1: 0x2401_0000, 16 KiB, Normal NC (0x0308_001b)
+    //   R2: 0x2401_4000, 16 KiB, Normal NC (0x0308_001b)
+    //   R3: 0x2401_4000, 16 KiB, Normal WB-RWA with SRD bit 1 set (subregion 1 disabled -> 0x030b_021b)
+    //   R4: 0x0800_0000, 64 KiB, Normal NC (0x0308_001f) so flash literal pools never pollute Set 0.
+    write32(MPU + 0x04, 0);
+    write32(MPU + 0x08, 0);
+    write32(MPU + 0x0c, AXI_WB);
+    write32(MPU + 0x10, 0x030b_001f);
+    write32(MPU + 0x08, 1);
+    write32(MPU + 0x0c, AXI_NC_HI);
+    write32(MPU + 0x10, 0x0308_001b);
+    write32(MPU + 0x08, 2);
+    write32(MPU + 0x0c, AXI_SRD_BASE);
+    write32(MPU + 0x10, 0x0308_001b);
+    write32(MPU + 0x08, 3);
+    write32(MPU + 0x0c, AXI_SRD_BASE);
+    write32(MPU + 0x10, 0x030b_021b);
+    write32(MPU + 0x08, 4);
+    write32(MPU + 0x0c, 0x0800_0000);
+    write32(MPU + 0x10, 0x0308_001f);
+    write32(MPU + 0x04, 5); // PRIVDEFENA | ENABLE
+    dsb_isb();
+
+    dcache_op_all(SCB_DCISW);
+    write32(SCB_CCR, read32(SCB_CCR) | (1 << 16));
+    dsb_isb();
+
+    // 7a. 5-way same-set eviction in Set 0 (stride 8 KiB = 256 sets * 32B).
+    for i in 0..4u32 {
+        write32(AXI_WB + i * 0x2000, 0x2000_0000 + i);
+    }
+    let mut evicted_before = 0u32;
+    for i in 0..4u32 {
+        let _ = dma_m2m(
+            DMA1,
+            0,
+            AXI_WB + i * 0x2000,
+            AXI_NC_HI + 4 * i,
+            1,
+            M2M_U32,
+            0x21,
+        );
+        if read32(AXI_NC_HI + 4 * i) == 0x2000_0000 + i {
+            evicted_before += 1;
+        }
+    }
+    log.push(0x7001, evicted_before); // 0 (all 4 ways fit in Set 0)
+
+    write32(AXI_WB + 4 * 0x2000, 0x2000_0004); // 5th line into Set 0 -> evicts 1 victim!
+    let mut evicted_after = 0u32;
+    for i in 0..4u32 {
+        let _ = dma_m2m(
+            DMA1,
+            0,
+            AXI_WB + i * 0x2000,
+            AXI_NC_HI + 4 * i,
+            1,
+            M2M_U32,
+            0x21,
+        );
+        if read32(AXI_NC_HI + 4 * i) == 0x2000_0000 + i {
+            evicted_after += 1;
+        }
+    }
+    log.push(0x7002, evicted_after); // 1 (exact 1 dirty way evicted & written back)
+
+    // 7b. Sub-word STRB + STRH dirty writeback preserving adjacent bytes.
+    write8(AXI_WB + 0x21, 0xaa);
+    write16(AXI_WB + 0x26, 0xbeef);
+    let _ = dma_m2m(DMA1, 0, AXI_WB + 0x20, AXI_NC_HI + 0x10, 2, M2M_U32, 0x21);
+    log.push(0x7003, read32(AXI_NC_HI + 0x10)); // 0x1122_3344 (still hidden)
+    log.push(0x7004, read32(AXI_NC_HI + 0x14)); // 0x5566_7788 (still hidden)
+    write32(SCB_DCCMVAC, AXI_WB + 0x20);
+    dsb_isb();
+    let _ = dma_m2m(DMA1, 0, AXI_WB + 0x20, AXI_NC_HI + 0x10, 2, M2M_U32, 0x21);
+    log.push(0x7005, read32(AXI_NC_HI + 0x10)); // 0x1122_aa44
+    log.push(0x7006, read32(AXI_NC_HI + 0x14)); // 0xbeef_7788
+
+    // 7c. DCIMVAC on a dirty line discards dirty bytes without writeback.
+    write32(AXI_WB + 0x40, 0xbbbb_2222);
+    write32(SCB_DCIMVAC, AXI_WB + 0x40);
+    dsb_isb();
+    let _ = dma_m2m(DMA1, 0, AXI_WB + 0x40, AXI_NC_HI + 0x18, 1, M2M_U32, 0x21);
+    log.push(0x7007, read32(AXI_NC_HI + 0x18)); // 0xaaaa_1111 (backing untouched)
+    log.push(0x7008, read32(AXI_WB + 0x40)); // 0xaaaa_1111 (CPU reloads old value)
+
+    // 7d. MPU SRD subregion disable: subregion 0 WB cached, subregion 1 falls through to R2 NC.
+    write32(AXI_SRD_BASE + 0x000, 0xdead_0000);
+    write32(AXI_SRD_BASE + 0x800, 0xdead_0001);
+    dsb_isb();
+    let _ = dma_m2m(
+        DMA1,
+        0,
+        AXI_SRD_BASE + 0x000,
+        AXI_NC_HI + 0x20,
+        1,
+        M2M_U32,
+        0x21,
+    );
+    let _ = dma_m2m(
+        DMA1,
+        0,
+        AXI_SRD_BASE + 0x800,
+        AXI_NC_HI + 0x24,
+        1,
+        M2M_U32,
+        0x21,
+    );
+    log.push(0x7009, read32(AXI_NC_HI + 0x20)); // 0x0101_0101 (subregion 0 is WB)
+    log.push(0x700a, read32(AXI_NC_HI + 0x24)); // 0xdead_0001 (subregion 1 bypassed R3 -> NC)
+
+    // Clean teardown.
+    dcache_op_all(SCB_DCCISW);
+    write32(SCB_CCR, read32(SCB_CCR) & !(1 << 16));
+    dsb_isb();
+    dcache_op_all(SCB_DCISW);
+    write32(MPU + 0x04, 0);
+    dsb_isb();
+}
+
+// ============================================================================
+// Suite 8: FDCAN TX FIFO/Queue, XIDAM, HPMS, overflow + TIM1/TIM5 + CRC + lazy FP
+// ============================================================================
+fn suite8_fdcan_tim_crc_fp(log: &mut Log) {
+    // 8a. FDCAN TX FIFO (TFQM=0) vs TX Queue (TFQM=1) arbitration ordering.
+    for (mode, tfqm_bit) in [(0u32, 0u32), (1u32, 1u32 << 30)] {
+        pulse_reset(0x94, 1 << 8);
+        write32(FDCAN1 + 0x18, 3);
+        let _ = poll(FDCAN1 + 0x18, 3, 3, 100_000);
+        write32(FDCAN1 + 0x18, 0x3a3);
+        write32(FDCAN1 + 0x10, 0x10); // TEST.LBCK
+        write32(FDCAN1 + 0x1c, 0x0000_0a03);
+        write32(FDCAN1 + 0x80, 0); // accept all into FIFO0
+        write32(FDCAN1 + 0xa0, (2 << 16) | 0x0100); // RXF0C: 2 elements at 0x100
+        write32(FDCAN1 + 0xbc, 0); // 8-byte RX elements (stride 16B)
+        write32(FDCAN1 + 0xc0, tfqm_bit | (2 << 24) | 0x0500); // 2 TX FIFO/Queue slots at 0x500
+        write32(FDCAN1 + 0xc8, 0); // 8-byte TX elements (stride 16B)
+        write32(FDCAN1 + 0x18, 0x3a1);
+        write32(FDCAN1 + 0x18, 0x3a0);
+        let _ = poll(FDCAN1 + 0x18, 1, 0, 100_000);
+
+        // Slot 0 = ID 0x300, Slot 1 = ID 0x100; submit simultaneously via TXBAR = 3.
+        write32(CAN_RAM + 0x0500, 0x300 << 18);
+        write32(CAN_RAM + 0x0504, 4 << 16);
+        write32(CAN_RAM + 0x0508, 0x0000_0300);
+        write32(CAN_RAM + 0x0510, 0x100 << 18);
+        write32(CAN_RAM + 0x0514, 4 << 16);
+        write32(CAN_RAM + 0x0518, 0x0000_0100);
+        write32(FDCAN1 + 0xd0, 3);
+        let _ = poll(FDCAN1 + 0xd8, 3, 3, 500_000);
+        let _ = poll(FDCAN1 + 0xa4, 0x7f, 2, 500_000);
+
+        let first = read32(CAN_RAM + 0x0108);
+        let second = read32(CAN_RAM + 0x0118);
+        log.push(0x8001 + 2 * mode, first); // FIFO: 0x300; Queue: 0x100
+        log.push(0x8002 + 2 * mode, second); // FIFO: 0x100; Queue: 0x300
+    }
+
+    // 8b. FDCAN XIDAM=0x1eff_ffff, GFC reject, HPMS (SFEC=5), and RX FIFO0 blocking overflow.
+    pulse_reset(0x94, 1 << 8);
+    write32(FDCAN1 + 0x18, 3);
+    let _ = poll(FDCAN1 + 0x18, 3, 3, 100_000);
+    write32(FDCAN1 + 0x18, 0x3a3);
+    write32(FDCAN1 + 0x10, 0x10);
+    write32(FDCAN1 + 0x1c, 0x0000_0a03);
+    write32(FDCAN1 + 0x80, 0x3c); // GFC: reject non-matching
+    write32(FDCAN1 + 0x84, (2 << 16) | 0x0000); // 2 std filters
+    write32(FDCAN1 + 0x88, (1 << 16) | 0x0040); // 1 ext filter
+    write32(FDCAN1 + 0x90, 0x1eff_ffff); // XIDAM masks off bit 24
+    write32(FDCAN1 + 0xa0, (2 << 16) | 0x0100); // RXF0C: 2 slots blocking
+    write32(FDCAN1 + 0xb0, (2 << 16) | 0x0200); // RXF1C: 2 slots blocking
+    write32(FDCAN1 + 0xbc, 0);
+    write32(FDCAN1 + 0xc0, (1 << 16) | 0x0500); // 1 dedicated TX buf
+    write32(FDCAN1 + 0xc8, 0);
+
+    // Std filter 0: ID 0x055 -> high-priority + store in FIFO0 (SFEC=5, SFT=1 dual)
+    write32(
+        CAN_RAM + 0x0000,
+        (1 << 30) | (5 << 27) | (0x055 << 16) | 0x055,
+    );
+    // Std filter 1: ID 0x066 -> FIFO0 (SFEC=1)
+    write32(
+        CAN_RAM + 0x0004,
+        (1 << 30) | (1 << 27) | (0x066 << 16) | 0x066,
+    );
+    // Ext filter 0: masked ID 0x1023_4567 -> FIFO1 (EFEC=2, EFT=1 dual)
+    write32(CAN_RAM + 0x0040, (2 << 29) | 0x1023_4567);
+    write32(CAN_RAM + 0x0044, (1 << 30) | 0x1023_4567);
+
+    write32(FDCAN1 + 0x18, 0x3a1);
+    write32(FDCAN1 + 0x18, 0x3a0);
+    let _ = poll(FDCAN1 + 0x18, 1, 0, 100_000);
+
+    // Send non-matching ID 0x777 -> rejected by GFC.
+    write32(CAN_RAM + 0x0500, 0x777 << 18);
+    write32(CAN_RAM + 0x0504, 4 << 16);
+    write32(CAN_RAM + 0x0508, 0xdead_0777);
+    write32(FDCAN1 + 0xd0, 1);
+    let _ = poll(FDCAN1 + 0xd8, 1, 1, 500_000);
+    log.push(0x8010, read32(FDCAN1 + 0xa4) & 0x7f); // 0 (rejected)
+
+    // Send extended ID 0x1123_4567 (bit 24 masked by XIDAM) -> accepted into FIFO1.
+    write32(CAN_RAM + 0x0500, (1 << 30) | 0x1123_4567);
+    write32(CAN_RAM + 0x0504, 4 << 16);
+    write32(CAN_RAM + 0x0508, 0x1123_4567);
+    write32(FDCAN1 + 0xd0, 1);
+    let _ = poll(FDCAN1 + 0xd8, 1, 1, 500_000);
+    log.push(0x8011, read32(FDCAN1 + 0xb4) & 0x7f); // 1
+    log.push(0x8012, read32(CAN_RAM + 0x0208)); // 0x1123_4567
+
+    // Send high-priority ID 0x055 -> sets IR.HPM (bit 8) and HPMS (MSI=2, BIDX=0).
+    write32(CAN_RAM + 0x0500, 0x055 << 18);
+    write32(CAN_RAM + 0x0504, 4 << 16);
+    write32(CAN_RAM + 0x0508, 0x0000_0055);
+    write32(FDCAN1 + 0xd0, 1);
+    let _ = poll(FDCAN1 + 0xd8, 1, 1, 500_000);
+    log.push(0x8013, (read32(FDCAN1 + 0x50) >> 8) & 1); // IR.HPM == 1
+    log.push(0x8014, read32(FDCAN1 + 0x94) & 0xffff); // HPMS = 0x0080 (MSI=2, BIDX=0, FIDX=0)
+
+    // Fill 2nd slot with 0x066, then send 3rd frame -> blocking FIFO0 overflow sets IR.RF0L (bit 3).
+    for v in [0x0000_0066u32, 0x0000_0067u32] {
+        write32(CAN_RAM + 0x0500, 0x066 << 18);
+        write32(CAN_RAM + 0x0504, 4 << 16);
+        write32(CAN_RAM + 0x0508, v);
+        write32(FDCAN1 + 0xd0, 1);
+        let _ = poll(FDCAN1 + 0xd8, 1, 1, 500_000);
+    }
+    log.push(0x8015, read32(FDCAN1 + 0xa4) & 0x7f); // fill stays 2
+    log.push(0x8016, (read32(FDCAN1 + 0x50) >> 3) & 1); // IR.RF0L == 1
+
+    // 8c. TIM1 BDTR.MOE + CC1IF and TIM5 32-bit halfword writes.
+    pulse_reset(0x98, 1); // TIM1
+    write32(TIM1 + 0x28, 0);
+    write32(TIM1 + 0x2c, 30);
+    write32(TIM1 + 0x34, 10); // CCR1 = 10
+    write32(TIM1 + 0x18, 0x68); // CH1 PWM1 + OC1PE
+    write32(TIM1 + 0x20, 1); // CC1E
+    write32(TIM1 + 0x44, 1 << 15); // BDTR.MOE
+    write32(TIM1 + 0x14, 1); // UG
+    write32(TIM1 + 0x10, 0); // clear SR
+    write32(TIM1 + 0x00, 1); // CEN
+    log.push(0x8020, poll(TIM1 + 0x10, 2, 2, 200_000)); // CC1IF == 2
+    log.push(0x8021, (read32(TIM1 + 0x44) >> 15) & 1); // MOE == 1
+    write32(TIM1 + 0x00, 0);
+
+    pulse_reset(0x90, 1 << 3); // TIM5
+    write32(TIM5 + 0x2c, 0xaabb_ccdd);
+    let lo = u32::from(read16(TIM5 + 0x2c));
+    let hi = u32::from(read16(TIM5 + 0x2e));
+    log.push(0x8022, (hi << 16) | lo); // 0xaabb_ccdd
+    write16(TIM5 + 0x2c, 0x5678);
+    log.push(0x8023, read32(TIM5 + 0x2c)); // 0x0000_5678 (upper lane zeroed on APB1!)
+    write32(TIM5 + 0x2c, 0xaabb_ccdd);
+    write16(TIM5 + 0x2e, 0x1234);
+    log.push(0x8024, read32(TIM5 + 0x2c)); // 0x1234_0000 (lower lane zeroed on APB1!)
+
+    // 8d. Hardware CRC unit: MPEG-2 CRC-32, Ethernet CRC-32 ("123456789"), 16-bit CCITT, IDR.
+    pulse_reset(0x88, 1 << 19); // CRC
+    write32(CRC + 0x04, 0x5a); // IDR
+    write32(CRC + 0x08, 1); // RESET
+    write32(CRC + 0x00, 0x1234_5678);
+    write32(CRC + 0x00, 0x9abc_def0);
+    log.push(0x8030, read32(CRC + 0x00)); // MPEG-2 CRC-32
+    log.push(0x8031, read32(CRC + 0x04)); // IDR preserved = 0x5a
+
+    // Ethernet / zlib CRC-32: REV_IN=1 (byte rev = 1<<5), REV_OUT=1 (1<<7), RESET=1.
+    write32(CRC + 0x08, (1 << 7) | (1 << 5) | 1);
+    write32(CRC + 0x00, 0x3132_3334); // "1234"
+    write32(CRC + 0x00, 0x3536_3738); // "5678"
+    write8(CRC + 0x00, b'9');
+    log.push(0x8032, !read32(CRC + 0x00)); // standard check value 0xcbf4_3926
+
+    // 16-bit CRC-CCITT: POLYSIZE=1 (1<<3), POL=0x1021, INIT=0xffff.
+    write32(CRC + 0x14, 0x1021);
+    write32(CRC + 0x10, 0xffff);
+    write32(CRC + 0x08, (1 << 3) | 1);
+    write16(CRC + 0x00, 0x3132);
+    write8(CRC + 0x00, 0x33);
+    log.push(0x8033, read32(CRC + 0x00));
+
+    // 8e. Lazy FPU stacking across PendSV: clobber s0..s3 inside PendSV, verify Thread restores.
+    write32(PENDSV_FP_FLAG, 1);
+    let (out0, out1, out2, out3): (u32, u32, u32, u32);
+    // SAFETY: Loads s0..s3 in Thread mode, pends PendSV (which writes 0xdead_0000..3 into s0..s3),
+    // and reads s0..s3 back after exception return.
+    unsafe {
+        asm!(
+            "vmov s0, {i0}",
+            "vmov s1, {i1}",
+            "vmov s2, {i2}",
+            "vmov s3, {i3}",
+            "str {pend}, [{icsr}]",
+            "dsb sy",
+            "isb sy",
+            "vmov {o0}, s0",
+            "vmov {o1}, s1",
+            "vmov {o2}, s2",
+            "vmov {o3}, s3",
+            i0 = in(reg) 0x3f80_0000u32,
+            i1 = in(reg) 0x4000_0000u32,
+            i2 = in(reg) 0x4040_0000u32,
+            i3 = in(reg) 0x4080_0000u32,
+            pend = in(reg) 1u32 << 28,
+            icsr = in(reg) SCB_ICSR,
+            o0 = out(reg) out0,
+            o1 = out(reg) out1,
+            o2 = out(reg) out2,
+            o3 = out(reg) out3,
+            options(nostack),
+        );
+    }
+    log.push(0x8040, read32(PENDSV_FP_FLAG)); // 2 (PendSV actually ran and clobbered s0..s3)
+    log.push(0x8041, out0); // 0x3f80_0000
+    log.push(0x8042, out1); // 0x4000_0000
+    log.push(0x8043, out2); // 0x4040_0000
+    log.push(0x8044, out3); // 0x4080_0000
+    write32(PENDSV_FP_FLAG, 0);
+}
+
+// ============================================================================
+// Suite 9: Standalone Plimsoll `extra` peripherals (BDMA, ADC3, WWDG1, RTC BKP)
+// ============================================================================
+fn suite9_extra_peripherals(log: &mut Log) {
+    // 9a. BDMA + DMAMUX2 on SRAM4 (0x3800_0000): 32-bit and 16-bit MEM2MEM copies.
+    pulse_reset(0x88, 1 << 21); // BDMARST
+    let src = SRAM4 + 0x000;
+    let dst = SRAM4 + 0x100;
+    for i in 0..4u32 {
+        write32(src + 4 * i, 0xcafe_0000 + i);
+        write32(dst + 4 * i, 0);
+    }
+    write32(BDMA + 0x04, 0xf); // IFCR clear ch0
+    write32(DMAMUX2 + 0x00, 17); // route adc3_dma just to verify readback
+    log.push(0x9001, read32(DMAMUX2 + 0x00));
+    write32(DMAMUX2 + 0x00, 0);
+
+    // Ch0: CNDTR=4, CPAR=src, CM0AR=dst, CCR = MEM2MEM(14)|MSIZE=32(11)|PSIZE=32(9)|MINC(7)|PINC(6)|EN(0)
+    write32(BDMA + 0x0c, 4);
+    write32(BDMA + 0x10, src);
+    write32(BDMA + 0x14, dst);
+    write32(
+        BDMA + 0x08,
+        (1 << 14) | (2 << 10) | (2 << 8) | (1 << 7) | (1 << 6) | 1,
+    );
+    let isr0 = poll(BDMA + 0x00, 2, 2, 200_000);
+    log.push(0x9002, isr0); // TCIF0 = 2
+    log.push(0x9003, read32(BDMA + 0x00) & 0xf); // GIF|TCIF|HTIF = 7
+    log.push(0x9004, read32(BDMA + 0x0c)); // CNDTR = 0
+    log.push(0x9005, read32(dst + 0));
+    log.push(0x9006, read32(dst + 12));
+    write32(BDMA + 0x08, 0);
+    write32(BDMA + 0x04, 0xf);
+
+    // Ch1: 16-bit MEM2MEM (6 halfwords).
+    for i in 0..6u32 {
+        write16(src + 2 * i, (0x4500 + i) as u16);
+        write16(dst + 2 * i, 0);
+    }
+    let ch1 = BDMA + 0x08 + 0x14;
+    write32(ch1 + 0x04, 6);
+    write32(ch1 + 0x08, src);
+    write32(ch1 + 0x0c, dst);
+    write32(
+        ch1 + 0x00,
+        (1 << 14) | (1 << 10) | (1 << 8) | (1 << 7) | (1 << 6) | 1,
+    );
+    let _ = poll(BDMA + 0x00, 2 << 4, 2 << 4, 200_000);
+    log.push(0x9007, (read32(BDMA + 0x00) >> 4) & 0xf); // 7
+    log.push(0x9008, read32(dst + 0)); // 4501_4500
+    log.push(0x9009, read32(dst + 8)); // 4505_4504
+    write32(ch1 + 0x00, 0);
+    write32(BDMA + 0x04, 0xf0);
+
+    // 9b. ADC3 (0x5802_6000) reset, wakeup, linear/offset calibration, enable.
+    pulse_reset(0x88, 1 << 24); // ADC3RST
+    log.push(0x9010, read32(ADC3 + 0x08)); // CR = DEEPPWD (0x2000_0000)
+    log.push(0x9011, read32(ADC3 + 0x0c)); // CFGR = JQDIS (0x8000_0000)
+    write32(ADC3 + 0x308, 1 << 16); // ADC3_CCR.CKMODE = HCLK/1
+    write32(ADC3 + 0x08, 0); // exit DEEPPWD
+    write32(ADC3 + 0x08, 1 << 28); // ADVREGEN
+    write32(ADC3 + 0x08, (1 << 31) | (1 << 28)); // ADCAL
+    log.push(0x9012, poll(ADC3 + 0x08, 1 << 31, 0, 200_000)); // 0
+    write32(ADC3 + 0x00, 1); // clear ADRDY
+    write32(ADC3 + 0x08, (1 << 28) | 1); // ADEN
+    log.push(0x9013, poll(ADC3 + 0x00, 1, 1, 200_000)); // 1
+    write32(ADC3 + 0x30, 18 << 6); // SQR1 rank 1 = ch18 (VREFINT)
+    log.push(0x9014, read32(ADC3 + 0x30));
+
+    // 9c. WWDG1 (0x5000_3000): free-running downcounter, CFR window/prescaler, EWIF with WDGA=0.
+    write32(WWDG1 + 0x04, 0x7f); // WDGTB=0 (4096 PCLK cycles = 64 us/tick)
+    write32(WWDG1 + 0x00, 0x7f); // reload T=0x7f, WDGA=0
+    write32(WWDG1 + 0x08, 0); // clear EWIF
+    log.push(0x9020, read32(WWDG1 + 0x00)); // 0x7f
+    log.push(0x9021, read32(WWDG1 + 0x04)); // 0x7f
+    log.push(0x9022, read32(WWDG1 + 0x08)); // 0
+    write32(WWDG1 + 0x04, (7 << 11) | 0x60); // WDGTB=7, W=0x60 (no EWI/WDGA)
+    log.push(0x9023, read32(WWDG1 + 0x04)); // 0x3860
+    // Verify free-running downcounter reaches 0x40 and latches EWIF=1 even with WDGA=0.
+    write32(WWDG1 + 0x04, 0x7f); // WDGTB=0
+    write32(WWDG1 + 0x00, 0x41); // 1 tick above 0x40 (~64 us)
+    write32(WWDG1 + 0x08, 0);
+    log.push(0x9024, poll(WWDG1 + 0x08, 1, 1, 200_000)); // 1 (EWIF fired!)
+    write32(WWDG1 + 0x08, 0); // clear EWIF
+
+    // 9d. RTC backup registers (PWR.CR1.DBP=1 -> RTC_BKP0R & RTC_BKP31R).
+    write32(PWR, read32(PWR) | (1 << 8)); // DBP = 1
+    let saved_bkp0 = read32(RTC + 0x50);
+    let saved_bkp31 = read32(RTC + 0xcc);
+    write32(RTC + 0x50, 0x1357_9bdf);
+    write32(RTC + 0xcc, 0x2468_ace0);
+    log.push(0x9030, read32(RTC + 0x50));
+    log.push(0x9031, read32(RTC + 0xcc));
+    write32(RTC + 0x50, saved_bkp0);
+    write32(RTC + 0xcc, saved_bkp31);
 }

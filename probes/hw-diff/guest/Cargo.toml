@@ -6,6 +6,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+hw-diff-gen = { path = "../gen" }
+
 [[bin]]
 name = "hw-diff-guest"
 path = "src/main.rs"

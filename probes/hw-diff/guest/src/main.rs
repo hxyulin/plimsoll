@@ -22,15 +22,17 @@ pub const FAULT_FLAG: u32 = 0x2001_0108;
 pub const IN_TEST: u32 = 0x2001_010c;
 pub const FAULT_CFSR: u32 = 0x2001_0110;
 pub const NVIC_STATE: u32 = 0x2001_0200;
+pub const STREAM_CASE_BUF: u32 = 0x2001_0400;
 pub const SCRATCH_STACK: u32 = 0x2001_1000;
 
 pub const MAGIC: u32 = 0x4857_4431; // "HWD1"
-pub const BUILD_ID: u32 = 0x0001_0001;
+pub const BUILD_ID: u32 = 0x0001_0005;
 
 pub const CMD_PING: u32 = 1;
 pub const CMD_ISA_BATCH: u32 = 2;
 pub const CMD_PERIPH_SUITE: u32 = 3;
 pub const CMD_MEM_SCRIPT: u32 = 4;
+pub const CMD_ISA_STREAM: u32 = 5;
 
 #[repr(C)]
 pub union Vector {
@@ -232,12 +234,30 @@ pub fn dsb_isb() {
 }
 
 pub fn crc32_mem(addr: u32, len: u32) -> u32 {
+    const TABLE: [u32; 16] = [
+        0x0000_0000,
+        0x1db7_1064,
+        0x3b6e_20c8,
+        0x26d9_30ac,
+        0x76dc_4190,
+        0x6b6b_51f4,
+        0x4db2_6158,
+        0x5005_713c,
+        0xedb8_8320,
+        0xf00f_9344,
+        0xd6d6_a3e8,
+        0xcb61_b38c,
+        0x9b64_c2b0,
+        0x86d3_d2d4,
+        0xa00a_e278,
+        0xbdbd_f21c,
+    ];
     let mut crc = u32::MAX;
     for i in 0..len {
-        crc ^= u32::from(read8(addr + i));
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
+        let b = u32::from(read8(addr + i));
+        crc ^= b;
+        crc = (crc >> 4) ^ TABLE[(crc & 0xf) as usize];
+        crc = (crc >> 4) ^ TABLE[(crc & 0xf) as usize];
     }
     !crc
 }
@@ -302,10 +322,11 @@ extern "C" fn guest_main() -> ! {
             continue;
         }
         let arg0 = read32(MAILBOX + 8);
+        let arg1 = read32(MAILBOX + 12);
         let (out_count, out_crc, status) = match cmd {
             CMD_PING => (0, 0, 0),
             CMD_ISA_BATCH => {
-                let (n, crc) = isa::run_isa_batch(PAYLOAD, arg0);
+                let (n, crc) = isa::run_isa_batch(PAYLOAD, arg0, arg1 != 0);
                 (n, crc, 0)
             }
             CMD_PERIPH_SUITE => {
@@ -315,6 +336,15 @@ extern "C" fn guest_main() -> ! {
             CMD_MEM_SCRIPT => {
                 let (n, crc) = run_mem_script(PAYLOAD, arg0);
                 (n, crc, 0)
+            }
+            CMD_ISA_STREAM => {
+                let seed_lo = read32(PAYLOAD);
+                let seed_hi = read32(PAYLOAD + 4);
+                let category = read32(PAYLOAD + 8);
+                let count = read32(PAYLOAD + 12);
+                let seed = u64::from(seed_lo) | (u64::from(seed_hi) << 32);
+                let (chunks, crc) = isa::run_isa_stream(PAYLOAD, seed, category, count);
+                (chunks, crc, 0)
             }
             _ => (0, 0, 0xbad0_0001),
         };
