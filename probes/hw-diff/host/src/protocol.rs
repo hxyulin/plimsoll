@@ -8,7 +8,7 @@ pub const MAILBOX: u32 = 0x2000_0000;
 pub const PAYLOAD: u32 = 0x2000_0100;
 
 pub const MAGIC: u32 = 0x4857_4431; // "HWD1"
-pub const BUILD_ID: u32 = 0x0001_0009;
+pub const BUILD_ID: u32 = 0x0001_000a;
 
 #[allow(dead_code)]
 pub const CMD_PING: u32 = 1;
@@ -30,6 +30,7 @@ pub const SUITE_DMA_ADV: u32 = 1 << 6;
 pub const SUITE_DCACHE_ADV: u32 = 1 << 7;
 pub const SUITE_FDCAN_TIM: u32 = 1 << 8;
 pub const SUITE_EXTRA: u32 = 1 << 9;
+pub const SUITE_CAN_WIRE: u32 = 1 << 10;
 pub const SUITE_ALL: u32 = 0x3ff;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +325,46 @@ pub fn record_name(id: u32) -> &'static str {
         0x9024 => "extra: WWDG1 free-running counter fires EWIF with WDGA=0",
         0x9030 => "extra: RTC BKP0R write/readback",
         0x9031 => "extra: RTC BKP31R write/readback",
+        0xa001 => "can-wire: FDCAN1 classic TXBTO",
+        0xa002 => "can-wire: FDCAN2 classic RXF0S",
+        0xa003 => "can-wire: FDCAN2 classic ID 0x123",
+        0xa004 => "can-wire: FDCAN2 classic word 0",
+        0xa005 => "can-wire: FDCAN2 classic word 1",
+        0xa006 => "can-wire: FDCAN2 reverse TXBTO",
+        0xa007 => "can-wire: FDCAN1 reverse RXF0S",
+        0xa008 => "can-wire: FDCAN1 reverse ID 0x246",
+        0xa009 => "can-wire: FDCAN1 reverse word 0",
+        0xa00a => "can-wire: FDCAN1 ECR clean after classic",
+        0xa010 => "can-wire: FDCAN1 29-bit 64B FD+BRS TXBTO",
+        0xa011 => "can-wire: FDCAN2 29-bit 64B FD+BRS RXF0S",
+        0xa012 => "can-wire: FDCAN2 29-bit XTD ID",
+        0xa013 => "can-wire: FDCAN2 FDF|BRS|DLC=15",
+        0xa014 => "can-wire: FDCAN2 64B word 0",
+        0xa015 => "can-wire: FDCAN2 64B word 15",
+        0xa016 => "can-wire: FDCAN1 ECR clean after FD+BRS",
+        0xa020 => "can-wire: arbitration FDCAN1 TXBTO",
+        0xa021 => "can-wire: arbitration FDCAN2 TXBTO",
+        0xa022 => "can-wire: arbitration FDCAN1 RXF0S",
+        0xa023 => "can-wire: arbitration FDCAN2 RXF0S",
+        0xa024 => "can-wire: arbitration winner 0x150 on FDCAN1",
+        0xa025 => "can-wire: arbitration blocker 0x050 on FDCAN2",
+        0xa026 => "can-wire: arbitration runner-up 0x250 on FDCAN2",
+        0xa030 => "can-wire: Error-Passive missing-ACK PSR.EP",
+        0xa031 => "can-wire: Error-Passive missing-ACK PSR.BO",
+        0xa032 => "can-wire: Error-Passive missing-ACK ECR.TEC=128",
+        0xa033 => "can-wire: Error-Passive stale TXBRP pending",
+        0xa034 => "can-wire: post-EP-purge fresh TXBTO",
+        0xa035 => "can-wire: post-EP-purge FDCAN2 RXF0S",
+        0xa036 => "can-wire: post-EP-purge fresh ID 0x112 (no stale 0x111)",
+        0xa037 => "can-wire: post-EP-purge fresh word 0",
+        0xa040 => "can-wire: physical Bus-Off PSR.BO=1",
+        0xa041 => "can-wire: physical Bus-Off CCCR.INIT=1",
+        0xa042 => "can-wire: physical Bus-Off IR.BO=1",
+        0xa043 => "can-wire: post-BO 128x11 recessive PSR.BO=0",
+        0xa044 => "can-wire: post-BO fresh TXBTO",
+        0xa045 => "can-wire: post-BO FDCAN2 RXF0S",
+        0xa046 => "can-wire: post-BO fresh ID 0x121 (no stale 0x120)",
+        0xa047 => "can-wire: post-BO fresh word 0",
         _ => "unknown",
     }
 }

@@ -4,8 +4,9 @@
 //! Keel reference runner and the bare-metal STM32H723 on-chip streaming engine.
 
 use hw_diff_gen::{
-    CAT_ALL, CAT_ALU, CAT_BRANCH, CAT_DSP, CAT_FP_MODE, CAT_FPU32, CAT_FPU64, CAT_MEM, CAT_SYS,
-    CAT_UNALIGNED, IsaCase, f32_is_nan, f64_is_nan, generate_case,
+    CAT_ALL, CAT_ALU, CAT_BRANCH, CAT_DSP, CAT_FP_MODE, CAT_FPU_ADV, CAT_FPU32, CAT_FPU64,
+    CAT_IT_BLOCK, CAT_MEM, CAT_MEM_ADV, CAT_SYS, CAT_UNALIGNED, IsaCase, f32_is_nan, f64_is_nan,
+    generate_case,
 };
 use keel_disasm::thumb::decode;
 
@@ -21,6 +22,9 @@ pub enum Category {
     FpMode,
     Branch,
     Unaligned,
+    ItBlock,
+    MemAdv,
+    FpuAdv,
 }
 
 impl Category {
@@ -36,8 +40,11 @@ impl Category {
             "fp-mode" => Ok(Self::FpMode),
             "branch" => Ok(Self::Branch),
             "unaligned" => Ok(Self::Unaligned),
+            "it-block" => Ok(Self::ItBlock),
+            "mem-adv" => Ok(Self::MemAdv),
+            "fpu-adv" => Ok(Self::FpuAdv),
             _ => Err(format!(
-                "unknown category '{s}' (expected all|alu|dsp|fpu32|fpu64|mem|sys|fp-mode|branch|unaligned)"
+                "unknown category '{s}' (expected all|alu|dsp|fpu32|fpu64|mem|sys|fp-mode|branch|unaligned|it-block|mem-adv|fpu-adv)"
             )),
         }
     }
@@ -54,6 +61,9 @@ impl Category {
             Self::FpMode => CAT_FP_MODE,
             Self::Branch => CAT_BRANCH,
             Self::Unaligned => CAT_UNALIGNED,
+            Self::ItBlock => CAT_IT_BLOCK,
+            Self::MemAdv => CAT_MEM_ADV,
+            Self::FpuAdv => CAT_FPU_ADV,
         }
     }
 }

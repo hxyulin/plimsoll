@@ -23,9 +23,9 @@ use fuzzer::{Category, diff_isa_case, disassemble_snippet, generate_range};
 use hw_diff_gen::hash_case_post_state;
 use protocol::{
     CMD_ISA_BATCH, CMD_ISA_STREAM, CMD_PERIPH_SUITE, FNV_OFFSET_BASIS, ISA_CASE_SIZE, IsaCase,
-    MAX_ISA_CASES, MAX_STREAM_CHUNKS, STREAM_CHUNK_SIZE, SUITE_ALL, SUITE_DCACHE, SUITE_DCACHE_ADV,
-    SUITE_DEEP, SUITE_DMA, SUITE_DMA_ADV, SUITE_EXTRA, SUITE_FDCAN, SUITE_FDCAN_TIM, SUITE_NVIC,
-    SUITE_RESET, decode_digests, decode_records, record_name,
+    MAX_ISA_CASES, MAX_STREAM_CHUNKS, STREAM_CHUNK_SIZE, SUITE_ALL, SUITE_CAN_WIRE, SUITE_DCACHE,
+    SUITE_DCACHE_ADV, SUITE_DEEP, SUITE_DMA, SUITE_DMA_ADV, SUITE_EXTRA, SUITE_FDCAN,
+    SUITE_FDCAN_TIM, SUITE_NVIC, SUITE_RESET, decode_digests, decode_records, record_name,
 };
 use sim::SimRunner;
 use target::HardwareTarget;
@@ -62,6 +62,7 @@ fn parse_suites(s: &str) -> Result<u32, String> {
             "dcache-adv" => SUITE_DCACHE_ADV,
             "fdcan-tim" => SUITE_FDCAN_TIM,
             "extra" => SUITE_EXTRA,
+            "can-wire" => SUITE_CAN_WIRE,
             other => return Err(format!("unknown suite '{other}'")),
         };
     }

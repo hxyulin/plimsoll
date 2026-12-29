@@ -26,7 +26,7 @@ pub const STREAM_CASE_BUF: u32 = 0x2001_0400;
 pub const SCRATCH_STACK: u32 = 0x2001_1000;
 
 pub const MAGIC: u32 = 0x4857_4431; // "HWD1"
-pub const BUILD_ID: u32 = 0x0001_0009;
+pub const BUILD_ID: u32 = 0x0001_000a;
 
 pub const CMD_PING: u32 = 1;
 pub const CMD_ISA_BATCH: u32 = 2;

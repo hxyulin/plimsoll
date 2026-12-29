@@ -8,6 +8,8 @@ const RCC: u32 = 0x5802_4400;
 const PWR: u32 = 0x5802_4800;
 const EXTI: u32 = 0x5800_0000;
 const SYSCFG: u32 = 0x5800_0400;
+const GPIOB: u32 = 0x5802_0400;
+const GPIOC: u32 = 0x5802_0800;
 const GPIOD: u32 = 0x5802_0c00;
 const CRC: u32 = 0x5802_4c00;
 const DMA1: u32 = 0x4002_0000;
@@ -160,6 +162,9 @@ pub fn run_periph_suites(buf_addr: u32, mask: u32) -> (u32, u32) {
     }
     if mask & (1 << 9) != 0 {
         suite9_extra_peripherals(&mut log);
+    }
+    if mask & (1 << 10) != 0 {
+        suite10_can_wire(&mut log);
     }
     let crc = crate::crc32_mem(buf_addr, log.count * 8);
     (log.count, crc)
@@ -1459,4 +1464,220 @@ fn suite9_extra_peripherals(log: &mut Log) {
     write32(RTC + 0x50, saved_bkp0);
     write32(RTC + 0xcc, saved_bkp31);
     write32(PWR, read32(PWR) & !(1 << 8)); // restore DBP = 0 for idempotent reruns
+}
+
+// ============================================================================
+// Suite 10 (opt-in `--suites can-wire`): Physical wire-level FDCAN1 <-> FDCAN2
+// Requires jumpering CAN1_H <-> CAN2_H and CAN1_L <-> CAN2_L on DM-MC02.
+// ============================================================================
+fn fdcan_setup_wire_node(base: u32, ram_off: u32, nbtp: u32, dbtp: u32, fdoe_brse: bool) {
+    let cur = read32(base + 0x18);
+    write32(base + 0x18, cur | 1); // CCCR.INIT = 1 (preserve mode bits until CCE = 1)
+    let _ = poll(base + 0x18, 1, 1, 200_000);
+    write32(base + 0x18, cur | 3); // CCCR.CCE | INIT
+    let _ = poll(base + 0x18, 3, 3, 200_000);
+    let mode = if fdoe_brse { 0x303 } else { 0x003 };
+    write32(base + 0x18, mode);
+    write32(base + 0x1c, nbtp);
+    write32(base + 0x0c, dbtp);
+    write32(base + 0x80, 0); // GFC: accept non-matching std/ext into FIFO0
+    write32(base + 0x84, 0); // SIDFC: 0 std filters
+    write32(base + 0x88, 0); // XIDFC: 0 ext filters
+    write32(base + 0x90, 0x1fff_ffff); // XIDAM
+    write32(base + 0xa0, (4 << 16) | ram_off); // RXF0C: 4 × 72B = 288B
+    write32(base + 0xbc, 0x0777); // RXESC: 64-byte data fields
+    write32(base + 0xc0, 0); // Reset TX FIFO/buffers per Bosch M_CAN §3.1.1
+    write32(base + 0xc0, (4 << 16) | (ram_off + 0x180)); // TXBC: 4 dedicated TX buffers
+    write32(base + 0xc8, 7); // TXESC: 64-byte TX buffers
+    write32(base + 0x50, 0x3fff_ffff); // clear IR
+    // Leave INIT in two steps (CCE=0, then INIT=0).
+    let no_cce = mode & !2;
+    write32(base + 0x18, no_cce);
+    write32(base + 0x18, no_cce & !1);
+    let _ = poll(base + 0x18, 1, 0, 200_000);
+}
+
+fn suite10_can_wire(log: &mut Log) {
+    // Enable GPIOB (bit 1), GPIOC (bit 2), GPIOD (bit 3) clocks.
+    write32(
+        RCC + 0xe0,
+        read32(RCC + 0xe0) | (1 << 1) | (1 << 2) | (1 << 3),
+    );
+    dsb_isb();
+
+    // Drive PC15 (V5_EN) high so DM-MC02's 5V rail for CAN transceivers is powered.
+    write32(GPIOC + 0x18, 1 << 15);
+    let c_mod = (read32(GPIOC) & !(3 << 30)) | (1 << 30);
+    write32(GPIOC, c_mod);
+
+    // Configure PD0 (FDCAN1_RX, AF9) and PD1 (FDCAN1_TX, AF9).
+    let d_mod = (read32(GPIOD) & !0xf) | 0xa;
+    write32(GPIOD, d_mod);
+    write32(GPIOD + 0x08, read32(GPIOD + 0x08) | 0xf); // very high speed
+    write32(GPIOD + 0x0c, (read32(GPIOD + 0x0c) & !0xf) | 0x1); // pull-up on PD0 RX
+    write32(GPIOD + 0x20, (read32(GPIOD + 0x20) & !0xff) | 0x99); // AF9 on PD0/PD1
+
+    // Configure PB5 (FDCAN2_RX, AF9) and PB6 (FDCAN2_TX, AF9).
+    let b_mod = (read32(GPIOB) & !(0xf << 10)) | (0xa << 10);
+    write32(GPIOB, b_mod);
+    write32(GPIOB + 0x08, read32(GPIOB + 0x08) | (0xf << 10)); // very high speed
+    write32(
+        GPIOB + 0x0c,
+        (read32(GPIOB + 0x0c) & !(0xf << 10)) | (0x1 << 10),
+    ); // pull-up PB5
+    write32(
+        GPIOB + 0x20,
+        (read32(GPIOB + 0x20) & !(0xff << 20)) | (0x99 << 20),
+    ); // AF9 PB5/PB6
+    dsb_isb();
+
+    // Short transceiver settle delay.
+    for _ in 0..20_000u32 {
+        let _ = read32(GPIOD);
+    }
+
+    pulse_reset(0x94, 1 << 8); // FDCAN reset
+
+    // 48 MHz PLL1Q FDCAN kernel clock:
+    //   1 Mbit/s nominal: NBRP=0 (/1), NTSEG1=34 (35 TQ), NTSEG2=11 (12 TQ), NSJW=11 (12 TQ)
+    //   2 Mbit/s data:    DBRP=0 (/1), DTSEG1=17 (18 TQ), DTSEG2=4 (5 TQ),   DSJW=3 (4 TQ)
+    const NBTP_1M: u32 = (11 << 25) | (34 << 8) | 11;
+    const DBTP_2M: u32 = (17 << 8) | (4 << 4) | 3;
+    const NBTP_250K: u32 = (11 << 25) | (3 << 16) | (34 << 8) | 11;
+
+    const RAM1: u32 = 0x0000;
+    const RAM2: u32 = 0x0400;
+    fdcan_setup_wire_node(FDCAN1, RAM1, NBTP_1M, DBTP_2M, true);
+    fdcan_setup_wire_node(FDCAN2, RAM2, NBTP_1M, DBTP_2M, true);
+
+    // 10a. Classic 11-bit bidirectional exchange (FDCAN1 <-> FDCAN2 at 1 Mbit/s).
+    write32(CAN_RAM + RAM1 + 0x180, 0x123 << 18);
+    write32(CAN_RAM + RAM1 + 0x184, 8 << 16);
+    write32(CAN_RAM + RAM1 + 0x188, 0x1122_3344);
+    write32(CAN_RAM + RAM1 + 0x18c, 0x5566_7788);
+    write32(FDCAN1 + 0xd0, 1);
+    log.push(0xa001, poll(FDCAN1 + 0xd8, 1, 1, 1_000_000)); // TXBTO bit 0
+    log.push(0xa002, poll(FDCAN2 + 0xa4, 0x7f, 1, 1_000_000)); // FDCAN2 RXF0S fill == 1
+    log.push(0xa003, read32(CAN_RAM + RAM2) & 0x5ffc_0000); // ID 0x123 << 18
+    log.push(0xa004, read32(CAN_RAM + RAM2 + 8)); // 0x1122_3344
+    log.push(0xa005, read32(CAN_RAM + RAM2 + 12)); // 0x5566_7788
+    write32(FDCAN2 + 0xa8, 0);
+
+    write32(CAN_RAM + RAM2 + 0x180, 0x246 << 18);
+    write32(CAN_RAM + RAM2 + 0x184, 8 << 16);
+    write32(CAN_RAM + RAM2 + 0x188, 0x99aa_bbcc);
+    write32(CAN_RAM + RAM2 + 0x18c, 0xddee_ff00);
+    write32(FDCAN2 + 0xd0, 1);
+    log.push(0xa006, poll(FDCAN2 + 0xd8, 1, 1, 1_000_000));
+    log.push(0xa007, poll(FDCAN1 + 0xa4, 0x7f, 1, 1_000_000));
+    log.push(0xa008, read32(CAN_RAM + RAM1) & 0x5ffc_0000); // ID 0x246 << 18
+    log.push(0xa009, read32(CAN_RAM + RAM1 + 8)); // 0x99aa_bbcc
+    log.push(0xa00a, read32(FDCAN1 + 0x40) & 0xffff); // ECR == 0 (0 wire errors)
+    write32(FDCAN1 + 0xa8, 0);
+
+    // 10b. Extended 29-bit + 64-byte CAN FD+BRS (1M/2M) over the physical wire.
+    write32(CAN_RAM + RAM1 + 0x180, (1 << 30) | 0x1abc_def5);
+    write32(CAN_RAM + RAM1 + 0x184, (1 << 21) | (1 << 20) | (15 << 16));
+    for w in 0..16u32 {
+        write32(CAN_RAM + RAM1 + 0x188 + 4 * w, 0xa500_0000 | w);
+    }
+    write32(FDCAN1 + 0xd0, 1);
+    log.push(0xa010, poll(FDCAN1 + 0xd8, 1, 1, 1_000_000));
+    log.push(0xa011, poll(FDCAN2 + 0xa4, 0x7f, 1, 1_000_000));
+    let slot = ((read32(FDCAN2 + 0xa4) >> 8) & 0x3f) * 72;
+    log.push(0xa012, read32(CAN_RAM + RAM2 + slot) & 0x7fff_ffff); // XTD | 0x1abc_def5
+    log.push(0xa013, (read32(CAN_RAM + RAM2 + slot + 4) >> 16) & 0x3f); // FDF|BRS|DLC15 = 0x3f
+    log.push(0xa014, read32(CAN_RAM + RAM2 + slot + 8)); // 0xa500_0000
+    log.push(0xa015, read32(CAN_RAM + RAM2 + slot + 8 + 60)); // 0xa500_000f
+    log.push(0xa016, read32(FDCAN1 + 0x40) & 0xffff); // ECR == 0
+    write32(FDCAN2 + 0xa8, (read32(FDCAN2 + 0xa4) >> 8) & 0x3f);
+
+    // 10c. True wire-level arbitration: FDCAN1 transmits a 64B FD blocker (0x050), while both
+    // FDCAN1 (0x250) and FDCAN2 (0x150) queue frames so they contend simultaneously at EOF.
+    // Lower ID (0x150 on FDCAN2) must win the wire before 0x250!
+    write32(CAN_RAM + RAM1 + 0x180, 0x050 << 18); // buf 0: blocker
+    write32(CAN_RAM + RAM1 + 0x184, (1 << 21) | (15 << 16)); // 64B FD @ 1M (~600 us)
+    write32(CAN_RAM + RAM1 + 0x188, 0xbbbb_0050);
+    write32(CAN_RAM + RAM1 + 0x180 + 72, 0x250 << 18); // buf 1: losing ID 0x250
+    write32(CAN_RAM + RAM1 + 0x184 + 72, 4 << 16);
+    write32(CAN_RAM + RAM1 + 0x188 + 72, 0x2500_cafe);
+    write32(CAN_RAM + RAM2 + 0x180, 0x150 << 18); // FDCAN2 buf 0: winning ID 0x150
+    write32(CAN_RAM + RAM2 + 0x184, 4 << 16);
+    write32(CAN_RAM + RAM2 + 0x188, 0x1500_beef);
+    // Start blocker on FDCAN1, immediately followed by competing 0x250 + 0x150!
+    write32(FDCAN1 + 0xd0, 1); // blocker starts on wire immediately
+    write32(FDCAN1 + 0xd0, 2); // 0x250 waits for blocker EOF
+    write32(FDCAN2 + 0xd0, 1); // 0x150 waits for blocker EOF -> contends with 0x250!
+    // Wait until FDCAN1 receives 0x150 AND both 0x250/0x150 finish cleanly.
+    log.push(0xa020, poll(FDCAN1 + 0xd8, 3, 3, 2_000_000)); // both buf0+buf1 sent
+    log.push(0xa021, poll(FDCAN2 + 0xd8, 1, 1, 2_000_000)); // 0x150 sent
+    log.push(0xa022, poll(FDCAN1 + 0xa4, 0x7f, 1, 2_000_000)); // FDCAN1 got 0x150
+    log.push(0xa023, poll(FDCAN2 + 0xa4, 0x7f, 2, 2_000_000)); // FDCAN2 got 0x050 + 0x250
+    let s1 = ((read32(FDCAN1 + 0xa4) >> 8) & 0x3f) * 72;
+    log.push(0xa024, read32(CAN_RAM + RAM1 + s1) & 0x5ffc_0000); // 0x150 << 18
+    write32(FDCAN1 + 0xa8, (read32(FDCAN1 + 0xa4) >> 8) & 0x3f);
+    let s2a = ((read32(FDCAN2 + 0xa4) >> 8) & 0x3f) * 72;
+    log.push(0xa025, read32(CAN_RAM + RAM2 + s2a) & 0x5ffc_0000); // 0x050 << 18 first
+    write32(FDCAN2 + 0xa8, (read32(FDCAN2 + 0xa4) >> 8) & 0x3f);
+    let s2b = ((read32(FDCAN2 + 0xa4) >> 8) & 0x3f) * 72;
+    log.push(0xa026, read32(CAN_RAM + RAM2 + s2b) & 0x5ffc_0000); // 0x250 << 18 second
+    write32(FDCAN2 + 0xa8, (read32(FDCAN2 + 0xa4) >> 8) & 0x3f);
+
+    // 10d. Real Error-Passive missing-ACK stall: put FDCAN2 into INIT (silent wire),
+    // transmit on FDCAN1 -> TEC climbs to 128 (PSR.EP=1, PSR.BO=0), purge stale frame via INIT,
+    // reconnect FDCAN2, and verify only the fresh post-recovery frame arrives.
+    write32(FDCAN2 + 0x18, read32(FDCAN2 + 0x18) | 1); // FDCAN2 -> INIT (no ACK on wire)
+    let _ = poll(FDCAN2 + 0x18, 1, 1, 200_000);
+    write32(CAN_RAM + RAM1 + 0x180, 0x111 << 18);
+    write32(CAN_RAM + RAM1 + 0x184, 4 << 16);
+    write32(CAN_RAM + RAM1 + 0x188, 0x57a1_e001); // stale frame
+    write32(FDCAN1 + 0xd0, 1);
+    log.push(0xa030, poll(FDCAN1 + 0x44, 1 << 5, 1 << 5, 2_000_000)); // PSR.EP == 1
+    log.push(0xa031, (read32(FDCAN1 + 0x44) >> 7) & 1); // PSR.BO == 0
+    log.push(0xa032, read32(FDCAN1 + 0x40) & 0xff); // ECR.TEC == 128
+    log.push(0xa033, read32(FDCAN1 + 0xcc) & 1); // TXBRP bit 0 still pending
+    // Purge stale frame through INIT (mirrors dm-mc02 Error-Passive stall purge) and reconnect.
+    write32(FDCAN1 + 0x18, read32(FDCAN1 + 0x18) | 1);
+    let _ = poll(FDCAN1 + 0x18, 1, 1, 200_000);
+    fdcan_setup_wire_node(FDCAN2, RAM2, NBTP_1M, DBTP_2M, true);
+    fdcan_setup_wire_node(FDCAN1, RAM1, NBTP_1M, DBTP_2M, true);
+    write32(CAN_RAM + RAM1 + 0x180, 0x112 << 18);
+    write32(CAN_RAM + RAM1 + 0x184, 4 << 16);
+    write32(CAN_RAM + RAM1 + 0x188, 0xf2e5_0112); // fresh frame
+    write32(FDCAN1 + 0xd0, 1);
+    log.push(0xa034, poll(FDCAN1 + 0xd8, 1, 1, 1_000_000));
+    log.push(0xa035, poll(FDCAN2 + 0xa4, 0x7f, 1, 1_000_000));
+    log.push(0xa036, read32(CAN_RAM + RAM2) & 0x5ffc_0000); // 0x112 << 18 (NOT stale 0x111!)
+    log.push(0xa037, read32(CAN_RAM + RAM2 + 8)); // 0xf2e5_0112
+    write32(FDCAN2 + 0xa8, 0);
+
+    // 10e. Real physical Bus-Off + 128x11 recessive-bit recovery:
+    // Put FDCAN2 on a mismatched bitrate (250 kbps) so its active error frames drive FDCAN1
+    // past TEC=255 into hardware Bus-Off (PSR.BO=1, CCCR.INIT=1, IR.BO=1).
+    fdcan_setup_wire_node(FDCAN2, RAM2, NBTP_250K, DBTP_2M, false);
+    write32(FDCAN1 + 0x50, 0x3fff_ffff); // clear IR
+    write32(CAN_RAM + RAM1 + 0x180, 0x120 << 18);
+    write32(CAN_RAM + RAM1 + 0x184, 8 << 16);
+    write32(CAN_RAM + RAM1 + 0x188, 0x57a1_e120);
+    write32(CAN_RAM + RAM1 + 0x18c, 0xdead_0120);
+    write32(FDCAN1 + 0xd0, 1);
+    log.push(0xa040, poll(FDCAN1 + 0x44, 1 << 7, 1 << 7, 4_000_000)); // PSR.BO == 1
+    log.push(0xa041, read32(FDCAN1 + 0x18) & 1); // CCCR.INIT == 1 (hardware set on BO)
+    log.push(0xa042, (read32(FDCAN1 + 0x50) >> 25) & 1); // IR.BO == 1
+    // Restore FDCAN2 to 1 Mbps, purge FDCAN1 stale TX, clear INIT to run 128x11 recessive recovery.
+    fdcan_setup_wire_node(FDCAN2, RAM2, NBTP_1M, DBTP_2M, true);
+    fdcan_setup_wire_node(FDCAN1, RAM1, NBTP_1M, DBTP_2M, true);
+    log.push(0xa043, poll(FDCAN1 + 0x44, 1 << 7, 0, 4_000_000)); // PSR.BO cleared -> 0
+    write32(CAN_RAM + RAM1 + 0x180, 0x121 << 18);
+    write32(CAN_RAM + RAM1 + 0x184, 4 << 16);
+    write32(CAN_RAM + RAM1 + 0x188, 0xf2e5_0121);
+    write32(FDCAN1 + 0xd0, 1);
+    log.push(0xa044, poll(FDCAN1 + 0xd8, 1, 1, 2_000_000));
+    log.push(0xa045, poll(FDCAN2 + 0xa4, 0x7f, 1, 2_000_000));
+    log.push(0xa046, read32(CAN_RAM + RAM2) & 0x5ffc_0000); // 0x121 << 18 (NOT stale 0x120!)
+    log.push(0xa047, read32(CAN_RAM + RAM2 + 8)); // 0xf2e5_0121
+    write32(FDCAN2 + 0xa8, 0);
+
+    // Leave FDCAN in clean reset state.
+    pulse_reset(0x94, 1 << 8);
 }

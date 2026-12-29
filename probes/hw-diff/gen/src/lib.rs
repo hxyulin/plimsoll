@@ -20,6 +20,9 @@ pub const CAT_SYS: u32 = 6;
 pub const CAT_FP_MODE: u32 = 7;
 pub const CAT_BRANCH: u32 = 8;
 pub const CAT_UNALIGNED: u32 = 9;
+pub const CAT_IT_BLOCK: u32 = 10;
+pub const CAT_MEM_ADV: u32 = 11;
+pub const CAT_FPU_ADV: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IsaCase {
@@ -352,7 +355,7 @@ fn emit_alu(rng: &mut Rng, buf: &mut CodeBuf) {
     let lo_m = rng.range(8) as u16;
     let s = u16::from(rng.bool());
 
-    match rng.range(14) {
+    match rng.range(19) {
         0 => {
             let op = rng.range(16) as u16;
             buf.h16(0x4000 | (op << 6) | (lo_m << 3) | lo_d);
@@ -446,13 +449,13 @@ fn emit_alu(rng: &mut Rng, buf: &mut CodeBuf) {
         10 => {
             let rdlo = rng.range(9) as u16;
             let rdhi = rdlo + 1;
-            let op = match rng.range(4) {
-                0 => 0xfb80,
-                1 => 0xfba0,
-                2 => 0xfbc0,
-                _ => 0xfbe0,
-            };
-            buf.h32(op | rn, (rdlo << 12) | (rdhi << 8) | rm);
+            match rng.range(5) {
+                0 => buf.h32(0xfb80 | rn, (rdlo << 12) | (rdhi << 8) | rm), // SMULL
+                1 => buf.h32(0xfba0 | rn, (rdlo << 12) | (rdhi << 8) | rm), // UMULL
+                2 => buf.h32(0xfbc0 | rn, (rdlo << 12) | (rdhi << 8) | rm), // SMLAL
+                3 => buf.h32(0xfbe0 | rn, (rdlo << 12) | (rdhi << 8) | rm), // UMLAL
+                _ => buf.h32(0xfbe0 | rn, (rdlo << 12) | (rdhi << 8) | 0x0060 | rm), // UMAAL
+            }
         }
         11 => {
             let unsigned = u16::from(rng.bool());
@@ -462,6 +465,105 @@ fn emit_alu(rng: &mut Rng, buf: &mut CodeBuf) {
             const OPS: &[u16] = &[0xb200, 0xb240, 0xb280, 0xb2c0, 0xba00, 0xba40, 0xbac0];
             let op = OPS[rng.range(OPS.len())];
             buf.h16(op | (lo_m << 3) | lo_d);
+        }
+        // 32-bit register-controlled shifts: LSL.W / LSR.W / ASR.W / ROR.W (S=0 or S=1)
+        13 => {
+            let op = rng.range(4) as u16;
+            buf.h32(0xfa00 | (op << 5) | (s << 4) | rn, 0xf000 | (rd << 8) | rm);
+        }
+        // ADDW / SUBW (12-bit immediate) and ADR.W (PC-relative +/- imm12)
+        14 => {
+            let imm12 = (rng.u32() as u16) & 0x0fff;
+            let i = (imm12 >> 11) & 1;
+            let imm3 = (imm12 >> 8) & 7;
+            let imm8 = imm12 & 0xff;
+            let sub = u16::from(rng.bool());
+            let base = if sub == 0 { 0xf200 } else { 0xf2a0 };
+            let src = if rng.range(4) == 0 { 15 } else { rn };
+            buf.h32(base | (i << 10) | src, (imm3 << 12) | (rd << 8) | imm8);
+        }
+        // Wide comparisons (TST / TEQ / CMN.W / CMP.W: rd=15, S=1) & MOV.W / MVN.W (rn=15) & RRX
+        15 => match rng.range(3) {
+            0 => {
+                // TST (0), TEQ (4), CMN (8), CMP (13) with shifted reg (including RRX: stype=3, imm5=0)
+                const CMP_OPS: &[u16] = &[0, 4, 8, 13];
+                let op = CMP_OPS[rng.range(CMP_OPS.len())];
+                let stype = rng.range(4) as u16;
+                let imm5 = if stype == 3 && rng.bool() {
+                    0 // RRX
+                } else {
+                    rng.range(32) as u16
+                };
+                let imm3 = (imm5 >> 2) & 7;
+                let imm2 = imm5 & 3;
+                buf.h32(
+                    0xea10 | (op << 5) | rn,
+                    (imm3 << 12) | (15 << 8) | (imm2 << 6) | (stype << 4) | rm,
+                );
+            }
+            1 => {
+                // MOV.W (op=2, rn=15) / MVN.W (op=3, rn=15) with RRX or shifted reg
+                let op = if rng.bool() { 2 } else { 3 };
+                let stype = rng.range(4) as u16;
+                let imm5 = if stype == 3 && rng.bool() {
+                    0
+                } else {
+                    rng.range(32) as u16
+                };
+                let imm3 = (imm5 >> 2) & 7;
+                let imm2 = imm5 & 3;
+                buf.h32(
+                    0xea00 | (op << 5) | (s << 4) | 15,
+                    (imm3 << 12) | (rd << 8) | (imm2 << 6) | (stype << 4) | rm,
+                );
+            }
+            _ => {
+                // TST/TEQ/CMN/CMP immediate
+                const CMP_OPS: &[u16] = &[0, 4, 8, 13];
+                let op = CMP_OPS[rng.range(CMP_OPS.len())];
+                let i = rng.range(2) as u16;
+                let imm3 = rng.range(8) as u16;
+                let imm8 = if i == 0 && (1..=3).contains(&imm3) {
+                    1 + rng.range(255) as u16
+                } else {
+                    rng.range(256) as u16
+                };
+                buf.h32(
+                    0xf010 | (i << 10) | (op << 5) | rn,
+                    (imm3 << 12) | (15 << 8) | imm8,
+                );
+            }
+        },
+        // 16-bit high-register ADD / CMP / MOV (0x4400 / 0x4500 / 0x4600) and narrow ADR (0xa000)
+        16 => match rng.range(4) {
+            0 => {
+                let d_hi = (rd >> 3) & 1;
+                buf.h16(0x4400 | (d_hi << 7) | (rm << 3) | (rd & 7));
+            }
+            1 => {
+                // ARMv7-M §A7.7.28: CMP T2 (0x4500) requires at least one high register (>= 8).
+                let hi_n = if rn < 8 && rm < 8 {
+                    8 + rng.range(2) as u16
+                } else {
+                    rn
+                };
+                let n_hi = (hi_n >> 3) & 1;
+                buf.h16(0x4500 | (n_hi << 7) | (rm << 3) | (hi_n & 7));
+            }
+            2 => {
+                let d_hi = (rd >> 3) & 1;
+                buf.h16(0x4600 | (d_hi << 7) | (rm << 3) | (rd & 7));
+            }
+            _ => {
+                let imm8 = rng.range(256) as u16;
+                buf.h16(0xa000 | (lo_d << 8) | imm8); // ADR Rd, label
+            }
+        },
+        // 16-bit narrow MOVS / CMP / ADDS / SUBS imm8
+        17 => {
+            let op = rng.range(4) as u16;
+            let imm8 = rng.range(256) as u16;
+            buf.h16(0x2000 | (op << 11) | (lo_d << 8) | imm8);
         }
         _ => {
             let cond = rng.range(14) as u16;
@@ -1029,54 +1131,422 @@ fn emit_sys(rng: &mut Rng, buf: &mut CodeBuf) {
     }
 }
 
-/// Table branches (`TBB`/`TBH`) with inline jump table inside the 32-byte snippet.
+/// Full 1..4-instruction IT blocks mixing narrow ALU (flag suppression!), narrow CMP
+/// (mid-IT flag update!), wide ALU, DSP, FPU, and memory accesses.
+fn emit_it_block(rng: &mut Rng, buf: &mut CodeBuf) {
+    let cond = rng.range(14) as u16;
+    let c0 = cond & 1;
+    // Choose 1..=4 instructions in the IT block, capping so the entire block fits before `bx lr`.
+    let max_n = ((30usize.saturating_sub(buf.len + 2)) / 4).clamp(1, 4);
+    let n = 1 + rng.range(max_n);
+    let mask: u16 = match n {
+        1 => 0x08,
+        2 => {
+            let b3 = if rng.bool() { c0 } else { c0 ^ 1 };
+            (b3 << 3) | 0x04
+        }
+        3 => {
+            let b3 = if rng.bool() { c0 } else { c0 ^ 1 };
+            let b2 = if rng.bool() { c0 } else { c0 ^ 1 };
+            (b3 << 3) | (b2 << 2) | 0x02
+        }
+        _ => {
+            let b3 = if rng.bool() { c0 } else { c0 ^ 1 };
+            let b2 = if rng.bool() { c0 } else { c0 ^ 1 };
+            let b1 = if rng.bool() { c0 } else { c0 ^ 1 };
+            (b3 << 3) | (b2 << 2) | (b1 << 1) | 0x01
+        }
+    };
+    buf.h16(0xbf00 | (cond << 4) | mask);
+
+    for _ in 0..n {
+        let rd = rng.range(8) as u16;
+        let rn = rng.range(8) as u16;
+        let rm = rng.range(8) as u16;
+        match rng.range(8) {
+            // Narrow 16-bit ADD/SUB/MOV/LSL (MUST NOT update APSR flags inside IT!)
+            0 => {
+                let sub = u16::from(rng.bool());
+                buf.h16(0x1800 | (sub << 9) | (rm << 6) | (rn << 3) | rd);
+            }
+            1 => {
+                let imm8 = rng.range(256) as u16;
+                // MOV (0), ADD (2), SUB (3) imm8 (flag-suppressed in IT)
+                let op = [0u16, 2, 3][rng.range(3)];
+                buf.h16(0x2000 | (op << 11) | (rd << 8) | imm8);
+            }
+            2 => {
+                // Narrow 16-bit bitwise/shift/mul (AND, EOR, LSL, LSR, ASR, ORR, BIC, MVN)
+                const OPS: &[u16] = &[0, 1, 2, 3, 4, 12, 13, 14, 15];
+                let op = OPS[rng.range(OPS.len())];
+                buf.h16(0x4000 | (op << 6) | (rm << 3) | rd);
+            }
+            // Narrow CMP inside IT (DOES update APSR flags when condition passes!)
+            3 => {
+                if rng.bool() {
+                    let imm8 = rng.range(256) as u16;
+                    buf.h16(0x2800 | (rd << 8) | imm8);
+                } else {
+                    buf.h16(0x4280 | (rm << 3) | rd);
+                }
+            }
+            // Wide 32-bit ALU (ADD/SUB/EOR/ORR with S=0 or S=1)
+            4 => {
+                const OPS: &[u16] = &[0, 2, 4, 8, 13];
+                let op = OPS[rng.range(OPS.len())];
+                let s = u16::from(rng.bool());
+                buf.h32(0xea00 | (op << 5) | (s << 4) | rn, (rd << 8) | rm);
+            }
+            // Conditional DSP (QADD / SADD16 / UQADD8)
+            5 => match rng.range(3) {
+                0 => buf.h32(0xfa80 | rn, 0xf080 | (rd << 8) | rm), // QADD
+                1 => buf.h32(0xfa90 | rn, 0xf000 | (rd << 8) | rm), // SADD16
+                _ => buf.h32(0xfa80 | rn, 0xf050 | (rd << 8) | rm), // UQADD8
+            },
+            // Conditional FPU (VADD.F32 / VSUB.F32 / VMUL.F32 / VABS.F32 / VNEG.F32)
+            6 => {
+                let sd = rng.range(16) as u16;
+                let sn = rng.range(16) as u16;
+                let sm = rng.range(16) as u16;
+                let (vd, d) = s_bits(sd);
+                let (vn, n_bit) = s_bits(sn);
+                let (vm, m_bit) = s_bits(sm);
+                match rng.range(4) {
+                    0 => buf.h32(
+                        0xee30 | (d << 6) | vn,
+                        0x0a00 | (vd << 12) | (n_bit << 7) | (m_bit << 5) | vm,
+                    ),
+                    1 => buf.h32(
+                        0xee30 | (d << 6) | vn,
+                        0x0a40 | (vd << 12) | (n_bit << 7) | (m_bit << 5) | vm,
+                    ),
+                    2 => buf.h32(
+                        0xee20 | (d << 6) | vn,
+                        0x0a00 | (vd << 12) | (n_bit << 7) | (m_bit << 5) | vm,
+                    ),
+                    _ => buf.h32(
+                        0xeeb0 | (d << 6),
+                        0x0ac0 | (vd << 12) | (m_bit << 5) | vm, // VABS.F32
+                    ),
+                }
+            }
+            // Conditional LDR.W / STR.W on [r11, #off]
+            _ => {
+                let off = (rng.range(15) * 4) as u16;
+                let op = if rng.bool() { 0xf8db } else { 0xf8cb };
+                buf.h32(op, (rd << 12) | off);
+            }
+        }
+    }
+}
+
+/// Advanced memory addressing: pre/post-indexed, negative offset, shifted register offset,
+/// unprivileged (`LDRT`/`STRT`...), `LDRD`/`STRD` indexed, `LDMDB`/`STMDB`, writeback `LDM`/`STM`,
+/// narrow `LDMIA`/`STMIA`, and `PLI`/`PLD`.
+fn emit_mem_adv(rng: &mut Rng, buf: &mut CodeBuf) {
+    // Keep r8 as a safe working base initialized from r10 (SCRATCH_MEM + 32) so multi-step
+    // writeback never drifts outside [SCRATCH_MEM, SCRATCH_MEM + 64).
+    let rt = rng.range(8) as u16;
+    match rng.range(8) {
+        // Pre-indexed / Post-indexed / Negative-offset single transfers around r10 (+32)
+        0..=1 => {
+            buf.h16(0x46d0); // mov r8, r10  (r8 = SCRATCH_MEM + 32)
+            let op = match rng.range(8) {
+                0 => 0xf850, // LDR
+                1 => 0xf840, // STR
+                2 => 0xf830, // LDRH
+                3 => 0xf820, // STRH
+                4 => 0xf810, // LDRB
+                5 => 0xf800, // STRB
+                6 => 0xf910, // LDRSB
+                _ => 0xf930, // LDRSH
+            };
+            let imm8 = (rng.range(7) * 4) as u16; // 0..=24 (fits in +/-32)
+            let mode = match rng.range(5) {
+                0 => 0x0c00, // negative offset [r8, #-imm8]
+                1 => 0x0f00, // pre-index + [r8, #+imm8]!
+                2 => 0x0d00, // pre-index - [r8, #-imm8]!
+                3 => 0x0b00, // post-index + [r8], #+imm8
+                _ => 0x0900, // post-index - [r8], #-imm8
+            };
+            buf.h32(op | 8, (rt << 12) | mode | imm8);
+        }
+        // Register-indexed shifted [r11, rm, LSL #0..3]
+        2 => {
+            let rm = (rt + 1) & 7;
+            let shift = rng.range(4) as u16;
+            let max_idx = (56 >> shift).max(1) as usize;
+            let idx = rng.range(max_idx) as u16;
+            buf.h16(0x2000 | (rm << 8) | idx); // movs rm, #idx
+            let op = match rng.range(8) {
+                0 => 0xf850,
+                1 => 0xf840,
+                2 => 0xf830,
+                3 => 0xf820,
+                4 => 0xf810,
+                5 => 0xf800,
+                6 => 0xf910,
+                _ => 0xf930,
+            };
+            buf.h32(op | 11, (rt << 12) | (shift << 4) | rm);
+        }
+        // Unprivileged LDRT/STRT/LDRHT/STRHT/LDRBT/STRBT/LDRSBT/LDRSHT on [r11, #off]
+        3 => {
+            let off = (rng.range(15) * 4) as u16;
+            let op = match rng.range(8) {
+                0 => 0xf850,
+                1 => 0xf840,
+                2 => 0xf830,
+                3 => 0xf820,
+                4 => 0xf810,
+                5 => 0xf800,
+                6 => 0xf910,
+                _ => 0xf930,
+            };
+            buf.h32(op | 11, (rt << 12) | 0x0e00 | off);
+        }
+        // LDRD / STRD with negative offset, Pre-index, or Post-index on r8 (= r10)
+        4 => {
+            buf.h16(0x46d0); // mov r8, r10
+            let rt2 = (rt + 1) & 7;
+            let load = u16::from(rng.bool());
+            let off_words = rng.range(6) as u16; // 0..=20 bytes
+            let puw = match rng.range(5) {
+                0 => 0x0100, // P=1, U=0, W=0 (negative offset)
+                1 => 0x01a0, // P=1, U=1, W=1 (pre +)
+                2 => 0x0120, // P=1, U=0, W=1 (pre -)
+                3 => 0x00a0, // P=0, U=1, W=1 (post +)
+                _ => 0x0020, // P=0, U=0, W=1 (post -)
+            };
+            buf.h32(
+                0xe840 | puw | (load << 4) | 8,
+                (rt << 12) | (rt2 << 8) | off_words,
+            );
+        }
+        // LDMDB / STMDB (decrement before, with or without writeback) on r8 (= r10)
+        5 => {
+            buf.h16(0x46d0); // mov r8, r10
+            let load = u16::from(rng.bool());
+            let wb = u16::from(rng.bool());
+            // At most 6 registers from r0..r7 (<= 24 bytes below SCRATCH_MEM + 32)
+            let mask = 3 | ((rng.u32() as u16) & 0x003f);
+            buf.h32(0xe900 | (wb << 5) | (load << 4) | 8, mask);
+        }
+        // LDMIA! / STMIA! (wide writeback on r8 = r11) or narrow 16-bit LDMIA/STMIA
+        6 => {
+            if rng.bool() {
+                buf.h16(0x46d8); // mov r8, r11
+                let load = u16::from(rng.bool());
+                let mask = 3 | ((rng.u32() as u16) & 0x007f);
+                buf.h32(0xe8a0 | (load << 4) | 8, mask);
+            } else {
+                buf.h16(0x46d8); // mov r8, r11
+                buf.h16(0x4647); // mov r7, r8  (narrow base must be r0..r7)
+                let load = u16::from(rng.bool());
+                // Narrow LDMIA/STMIA r7!, {r0..r6 subset}: keep r7 out of mask so no edge ambiguity
+                let mask = 1 | ((rng.u32() as u16) & 0x003f);
+                buf.h16(0xc000 | (load << 11) | (7 << 8) | mask);
+            }
+        }
+        // PLI / PLD preload hints (immediate, negative offset, register offset)
+        _ => {
+            buf.h32(0xf99b, 0xf008); // PLI [r11, #8]
+            buf.h32(0xf81a, 0xfc04); // PLD [r10, #-4]
+            buf.h16(0x2004); // movs r0, #4
+            buf.h32(0xf91b, 0xf010); // PLI [r11, r0, lsl #1]
+        }
+    }
+}
+
+/// Advanced FPv5-D16: `VMOV` immediate (all 256 `VFPExpandImm` constants), 2-core-register `VMOV`,
+/// `VCMP`/`VCMPE` `#0.0`, directed `F64 -> int` (`VCVTA`/`N`/`P`/`M`), negative-offset `VLDR`/`VSTR`,
+/// `VLDMDB`/`VSTMDB` and writeback `VLDMIA!`/`VSTMIA!`, and `VMRS`/`VMSR` core transfers.
+fn emit_fpu_adv(rng: &mut Rng, buf: &mut CodeBuf) {
+    let sd = rng.range(16) as u16;
+    let (vd, d) = s_bits(sd);
+    let dd = rng.range(12) as u16;
+    let dm = rng.range(12) as u16;
+
+    match rng.range(7) {
+        // VMOV.F32 / VMOV.F64 #imm8 (VFPExpandImm)
+        0 => {
+            let imm8 = rng.range(256) as u16;
+            let imm4h = imm8 >> 4;
+            let imm4l = imm8 & 0xf;
+            if rng.bool() {
+                buf.h32(0xeeb0 | (d << 6) | imm4h, 0x0a00 | (vd << 12) | imm4l);
+            } else {
+                buf.h32(0xeeb0 | imm4h, 0x0b00 | (dd << 12) | imm4l);
+            }
+        }
+        // VMOV between two core registers and Dm or Sm, Sm+1
+        1 => {
+            let to_core = u16::from(rng.bool());
+            let rt = rng.range(8) as u16;
+            let rt2 = (rt + 1 + rng.range(7) as u16) & 7; // guaranteed rt != rt2
+            if rng.bool() {
+                let s_start = rng.range(30) as u16;
+                let (vm, m) = s_bits(s_start);
+                buf.h32(
+                    0xec40 | (to_core << 4) | rt2,
+                    0x0a10 | (rt << 12) | (m << 5) | vm,
+                );
+            } else {
+                buf.h32(0xec40 | (to_core << 4) | rt2, 0x0b10 | (rt << 12) | dm);
+            }
+        }
+        // VCMP / VCMPE with #0.0 (F32 or F64) + VMRS APSR_nzcv, FPSCR
+        2 => {
+            let signaling = u16::from(rng.bool());
+            if rng.bool() {
+                buf.h32(0xeeb5 | (d << 6), 0x0a40 | (vd << 12) | (signaling << 7));
+            } else {
+                buf.h32(0xeeb5, 0x0b40 | (dd << 12) | (signaling << 7));
+            }
+            buf.h32(0xeef1, 0xfa10);
+        }
+        // Directed F64 -> S32/U32 (VCVTA / VCVTN / VCVTP / VCVTM .S32/.U32.F64)
+        3 => {
+            let rm_mode = rng.range(4) as u16;
+            let signed = u16::from(rng.bool());
+            buf.h32(
+                0xfebc | (d << 6) | rm_mode,
+                0x0b40 | (vd << 12) | (signed << 7) | dm,
+            );
+        }
+        // Negative-offset VLDR / VSTR on r10 (SCRATCH_MEM + 32)
+        4 => {
+            let load = u16::from(rng.bool());
+            let off_words = rng.range(7) as u16; // -24..=0 bytes
+            if rng.bool() {
+                buf.h32(
+                    0xed00 | (d << 6) | (load << 4) | 10,
+                    0x0a00 | (vd << 12) | off_words,
+                );
+            } else {
+                buf.h32(0xed00 | (load << 4) | 10, 0x0b00 | (dd << 12) | off_words);
+            }
+        }
+        // VLDMDB! / VSTMDB! (on r8 = r10) or VLDMIA! / VSTMIA! (on r8 = r11)
+        5 => {
+            let load = u16::from(rng.bool());
+            let count = 1 + rng.range(4) as u16;
+            if rng.bool() {
+                // VLDMDB! / VSTMDB! (P=1, U=0, W=1 -> 0xed20) on r8 = r10 (up to 32 bytes below +32)
+                buf.h16(0x46d0); // mov r8, r10
+                if rng.bool() {
+                    buf.h32(0xed28 | (load << 4), 0x0a00 | count);
+                } else {
+                    buf.h32(0xed28 | (load << 4), 0x0b00 | (count * 2));
+                }
+            } else {
+                // VLDMIA! / VSTMIA! (P=0, U=1, W=1 -> 0xeca0) on r8 = r11
+                buf.h16(0x46d8); // mov r8, r11
+                if rng.bool() {
+                    buf.h32(0xeca8 | (load << 4), 0x0a00 | count);
+                } else {
+                    buf.h32(0xeca8 | (load << 4), 0x0b00 | (count * 2));
+                }
+            }
+        }
+        // VMRS Rt, FPSCR (masked to NZCV) + VMSR FPSCR, Rt
+        _ => {
+            let rt = rng.range(8) as u16;
+            buf.h32(0xeef1, 0x0a10 | (rt << 12)); // VMRS rt, FPSCR
+            // Keep only NZCV (bits 31:28) so unmodeled cumulative exception bits don't diverge
+            buf.h32(0xf000 | rt, 0x000f | (rt << 8)); // AND rt, rt, #0x0f (zeroes non-NZCV)
+            buf.h32(0xea4f, 0x7000 | (rt << 8) | rt); // LSL rt, rt, #28 -> NZCV bits
+            buf.h32(0xeee1, 0x0a10 | (rt << 12)); // VMSR FPSCR, rt
+        }
+    }
+}
+
+/// Branches (`TBB`/`TBH`, wide `B.W` T3/T4, `BL` + `BX LR`, and `DMB`/`DSB`/`ISB` barriers).
 fn emit_branch_snippet(rng: &mut Rng) -> ([u8; 32], u32) {
     let mut buf = CodeBuf::new();
-    let idx = rng.range(4) as u16;
-    if rng.bool() {
-        // Layout (TBB [pc, r0]):
-        //   00: movs r0, #idx          (2B)
-        //   02: tbb [pc, r0]           (4B -> PC = 0x06, table at 0x06..0x0a)
-        //   06: table bytes [2, 4, 6, 8] -> targets 0x06 + 2*b = 0x0a, 0x0e, 0x12, 0x16
-        //   0a: adds r1, #1; bx lr     (4B)
-        //   0e: adds r1, #2; bx lr     (4B)
-        //   12: adds r1, #3; bx lr     (4B)
-        //   16: adds r1, #4; bx lr     (4B)
-        buf.h16(0x2000 | idx); // movs r0, #idx
-        buf.h32(0xe8df, 0xf000); // tbb [pc, r0]
-        buf.h16(0x0402); // entries 0, 1: 2, 4
-        buf.h16(0x0806); // entries 2, 3: 6, 8
-        buf.h16(0x3101);
-        buf.h16(0x4770);
-        buf.h16(0x3102);
-        buf.h16(0x4770);
-        buf.h16(0x3103);
-        buf.h16(0x4770);
-        buf.h16(0x3104);
-        buf.h16(0x4770);
-    } else {
-        // Layout (TBH [pc, r0, LSL #1]):
-        //   00: movs r0, #idx          (2B)
-        //   02: tbh [pc, r0, lsl #1]   (4B -> PC = 0x06, table at 0x06..0x0e)
-        //   06: table halfwords [4, 6, 8, 10] -> targets 0x06 + 2*h = 0x0e, 0x12, 0x16, 0x1a
-        //   0e: adds r2, #11; bx lr    (4B)
-        //   12: adds r2, #22; bx lr    (4B)
-        //   16: adds r2, #33; bx lr    (4B)
-        //   1a: adds r2, #44; bx lr    (4B)
-        buf.h16(0x2000 | idx);
-        buf.h32(0xe8df, 0xf010); // tbh [pc, r0, lsl #1]
-        buf.h16(4);
-        buf.h16(6);
-        buf.h16(8);
-        buf.h16(10);
-        buf.h16(0x320b);
-        buf.h16(0x4770);
-        buf.h16(0x3216);
-        buf.h16(0x4770);
-        buf.h16(0x3221);
-        buf.h16(0x4770);
-        buf.h16(0x322c);
-        buf.h16(0x4770);
+    match rng.range(5) {
+        0 => {
+            let idx = rng.range(4) as u16;
+            buf.h16(0x2000 | idx); // movs r0, #idx
+            buf.h32(0xe8df, 0xf000); // tbb [pc, r0]
+            buf.h16(0x0402); // entries 0, 1: 2, 4
+            buf.h16(0x0806); // entries 2, 3: 6, 8
+            buf.h16(0x3101);
+            buf.h16(0x4770);
+            buf.h16(0x3102);
+            buf.h16(0x4770);
+            buf.h16(0x3103);
+            buf.h16(0x4770);
+            buf.h16(0x3104);
+            buf.h16(0x4770);
+        }
+        1 => {
+            let idx = rng.range(4) as u16;
+            buf.h16(0x2000 | idx);
+            buf.h32(0xe8df, 0xf010); // tbh [pc, r0, lsl #1]
+            buf.h16(4);
+            buf.h16(6);
+            buf.h16(8);
+            buf.h16(10);
+            buf.h16(0x320b);
+            buf.h16(0x4770);
+            buf.h16(0x3216);
+            buf.h16(0x4770);
+            buf.h16(0x3221);
+            buf.h16(0x4770);
+            buf.h16(0x322c);
+            buf.h16(0x4770);
+        }
+        // Conditional B.W (T3) forward jump + unconditional B.W (T4) forward jump
+        2 => {
+            let cond = rng.range(14) as u16;
+            // 00: b<cond>.w +8 (target = 0x04 + 8 = 0x0c)
+            //     T3: 11110 S cond imm6 | 10 J1 0 J2 imm11 -> imm11 = 4 (offset = 8)
+            buf.h32(0xf000 | (cond << 6), 0x8004);
+            // 04: adds r1, #5 (2B)
+            buf.h16(0x3105);
+            // 06: b.w +6 (target = 0x0a + 6 = 0x10)
+            //     T4: 11110 S imm10 | 10 J1 1 J2 imm11 -> J1=1, J2=1, S=0, imm11=3 (offset = 6)
+            buf.h32(0xf000, 0xb803);
+            // 0a: nop (2B)
+            buf.h16(0xbf00);
+            // 0c: adds r1, #13 (2B)
+            buf.h16(0x310d);
+            // 0e: adds r2, #3 (2B)
+            buf.h16(0x3203);
+            // 10: bx lr
+            buf.h16(0x4770);
+        }
+        // BL local subroutine + BX LR (saves/restores snippet LR on isolated scratch stack)
+        3 => {
+            let imm = 1 + rng.range(127) as u16;
+            // 00: push {r4, lr}  (2B)
+            buf.h16(0xb510);
+            // 02: bl +4          (4B -> PC=0x06, target = 0x06 + 4 = 0x0a)
+            //     T1: 11110 S imm10 | 11 J1 1 J2 imm11 -> J1=1, J2=1, S=0, imm11=2 (offset=4)
+            buf.h32(0xf000, 0xf802);
+            // 06: adds r3, #7    (2B)
+            buf.h16(0x3307);
+            // 08: pop {r4, pc}   (2B -> returns to trampoline!)
+            buf.h16(0xbd10);
+            // 0a: adds r0, #imm  (2B)
+            buf.h16(0x3000 | imm);
+            // 0c: eors r0, r1    (2B)
+            buf.h16(0x4048);
+            // 0e: bx lr          (2B -> returns to 0x06)
+            buf.h16(0x4770);
+        }
+        // DMB / DSB / ISB memory barriers interleaved with ALU
+        _ => {
+            let imm = 1 + rng.range(63) as u16;
+            buf.h16(0x3000 | imm); // adds r0, #imm
+            buf.h32(0xf3bf, 0x8f5f); // dmb sy
+            buf.h16(0x3100 | imm); // adds r1, #imm
+            buf.h32(0xf3bf, 0x8f4f); // dsb sy
+            buf.h16(0x3200 | imm); // adds r2, #imm
+            buf.h32(0xf3bf, 0x8f6f); // isb sy
+            buf.h16(0x4770); // bx lr
+        }
     }
     buf.finish_raw()
 }
@@ -1093,21 +1563,19 @@ pub fn generate_case(seed: u64, category: u32, index: u32) -> IsaCase {
     case.apsr = (rng.u32() & 0xf800_0000) | (rng.u32() & 0x000f_0000);
 
     let chosen = if category == CAT_ALL {
-        match rng.range(16) {
+        match rng.range(24) {
             0..=3 => CAT_ALU,
             4..=7 => CAT_DSP,
             8..=9 => CAT_FPU32,
             10..=11 => CAT_FPU64,
-            12 => CAT_MEM,
-            13 => CAT_FP_MODE,
-            14 => {
-                if rng.bool() {
-                    CAT_SYS
-                } else {
-                    CAT_BRANCH
-                }
-            }
-            _ => CAT_UNALIGNED,
+            12..=13 => CAT_MEM,
+            14..=15 => CAT_FP_MODE,
+            16 => CAT_SYS,
+            17 => CAT_BRANCH,
+            18 => CAT_UNALIGNED,
+            19..=20 => CAT_IT_BLOCK,
+            21..=22 => CAT_MEM_ADV,
+            _ => CAT_FPU_ADV,
         }
     } else {
         category
@@ -1123,7 +1591,7 @@ pub fn generate_case(seed: u64, category: u32, index: u32) -> IsaCase {
     };
     case.fpscr = (rng.u32() & 0xf000_0000) | rmode;
 
-    if chosen == CAT_FPU64 || (chosen == CAT_FP_MODE && rng.bool()) {
+    if chosen == CAT_FPU64 || ((chosen == CAT_FP_MODE || chosen == CAT_FPU_ADV) && rng.bool()) {
         for d in 0..16 {
             let bits = rng.f64_val();
             case.fpu[2 * d] = bits as u32;
@@ -1151,13 +1619,13 @@ pub fn generate_case(seed: u64, category: u32, index: u32) -> IsaCase {
     }
 
     let n_insts = match chosen {
-        CAT_SYS => 1,
+        CAT_SYS | CAT_IT_BLOCK | CAT_MEM_ADV | CAT_FPU_ADV => 1,
         CAT_MEM | CAT_UNALIGNED | CAT_FP_MODE => 1 + rng.range(2),
         _ => 1 + rng.range(4),
     };
     let mut buf = CodeBuf::new();
     for _ in 0..n_insts {
-        if buf.len + 8 > 30 {
+        if buf.len + 12 > 30 {
             break;
         }
         match chosen {
@@ -1169,6 +1637,9 @@ pub fn generate_case(seed: u64, category: u32, index: u32) -> IsaCase {
             CAT_SYS => emit_sys(&mut rng, &mut buf),
             CAT_FP_MODE => emit_fp_mode(&mut rng, &mut buf),
             CAT_UNALIGNED => emit_unaligned(&mut rng, &mut buf),
+            CAT_IT_BLOCK => emit_it_block(&mut rng, &mut buf),
+            CAT_MEM_ADV => emit_mem_adv(&mut rng, &mut buf),
+            CAT_FPU_ADV => emit_fpu_adv(&mut rng, &mut buf),
             _ => emit_alu(&mut rng, &mut buf),
         }
     }

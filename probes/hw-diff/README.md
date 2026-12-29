@@ -38,6 +38,14 @@ SWD, with automatic CLI `probe-rs` fallback) and runs the exact same flash image
    - `extra` (bit 9): standalone Plimsoll `extra` models verified against silicon — `BDMA` +
      `DMAMUX2` on `SRAM4`, `ADC3` wakeup/calibration/enable, `WWDG1` free-running counter +
      `EWIF` with `WDGA = 0`, and `RTC` backup registers (`BKP0R`/`BKP31R`).
+   - `can-wire` (bit 10, opt-in via `--suites can-wire`): real physical wire-level
+     `FDCAN1` (`PD0`/`PD1` AF9) ↔ `FDCAN2` (`PB5`/`PB6` AF9) test on a DM-MC02 with
+     `CAN1_H ↔ CAN2_H` and `CAN1_L ↔ CAN2_L` jumpered together (40 observations): classic
+     1 Mbit/s bidirectional exchange, 29-bit extended 64-byte CAN FD+BRS (1M/2M), wire-level
+     arbitration (`0x150` beating `0x250` behind a `0x050` blocker), Error-Passive missing-ACK
+     stall (`ECR.TEC == 128`, `PSR.EP == 1`) + stale-frame purge, and mismatched-bitrate
+     physical Bus-Off (`PSR.BO == 1`, `CCCR.INIT == 1`, `IR.BO == 1`) + 128×11 recessive
+     recovery.
 2. **High-Throughput Streaming Cortex-M7 ISA Fuzzer (`hw-diff stream` & `hw-diff isa`):**
    - Shares the `#![no_std]` crate `probes/hw-diff/gen` between host and bare-metal guest.
    - `hw-diff stream` sends a 16-byte `(seed, category, count)` descriptor once per 16,384-case
@@ -47,10 +55,18 @@ SWD, with automatic CLI `probe-rs` fallback) and runs the exact same flash image
      same chunks in parallel across host CPU cores (**~40,000 end-to-end cases/s** over 10 MHz
      CMSIS-DAP SWD), and automatically bisects any differing chunk via `CMD_ISA_BATCH` for exact
      instruction disassembly and register diffs.
-   - Covers 10 categories: `all`, `alu`, `dsp`, `fpu32`, `fpu64`, `mem`, `sys`, `fp-mode`
-     (`FPSCR.RMode` `RN`/`RP`/`RM`/`RZ` with `VRINTR`/`VRINTX`/`VCVTR`, fixed-point `VCVT`,
-     `VPUSH`/`VPOP`, `VLDMIA`/`VSTMIA`), `branch` (`TBB`/`TBH` with inline jump tables), and
-     `unaligned` (`LDR`/`STR`/`LDRH`/`STRH`/`LDRSH` at unaligned DTCM offsets).
+   - Covers 13 categories: `all`, `alu` (including 32-bit register shifts, `ADDW`/`SUBW`,
+     `ADR`, `UMAAL`, `TST`/`TEQ`/`CMP.W`/`CMN.W`/`RRX`, high-register T2), `dsp`, `fpu32`,
+     `fpu64`, `mem`, `sys`, `fp-mode` (`FPSCR.RMode` `RN`/`RP`/`RM`/`RZ` with
+     `VRINTR`/`VRINTX`/`VCVTR`, fixed-point `VCVT`, `VPUSH`/`VPOP`, `VLDMIA`/`VSTMIA`),
+     `branch` (`TBB`/`TBH`, wide `B.W` T3/T4, `BL`+`BX LR`, `DMB`/`DSB`/`ISB`), `unaligned`
+     (`LDR`/`STR`/`LDRH`/`STRH`/`LDRSH` at unaligned DTCM offsets), `it-block` (full 1..4-op
+     `IT` blocks mixing flag-suppressed narrow ALU, mid-IT `CMP`, wide ALU, DSP, FPU, and
+     memory), `mem-adv` (pre/post-indexed, negative offset, shifted register offset,
+     `LDRT`/`STRT` unprivileged, `LDRD`/`STRD` indexed, `LDMDB`/`STMDB`, writeback `LDM`/`STM`,
+     `PLI`/`PLD`), and `fpu-adv` (`VMOV` 8-bit `VFPExpandImm`, 2-core-register `VMOV`,
+     `VCMP`/`VCMPE` `#0.0`, directed `F64 -> int`, negative-offset `VLDR`/`VSTR`,
+     `VLDMDB!`/`VSTMDB!`, `VLDMIA!`/`VSTMIA!`, and `VMRS`/`VMSR` core transfers).
 
 ## Usage
 
@@ -70,5 +86,6 @@ cargo build --release
 
 # Run specific peripheral suites or targeted ISA categories:
 ./target/release/hw-diff periph --ssh metis --probe ef1a:74e5 --suites dma-adv,dcache-adv,fdcan-tim,extra
-./target/release/hw-diff stream --ssh metis --probe ef1a:74e5 --category fp-mode --count 4096
+./target/release/hw-diff periph --ssh metis --probe ef1a:74e5 --suites can-wire
+./target/release/hw-diff stream --ssh metis --probe ef1a:74e5 --category it-block --count 16384
 ```

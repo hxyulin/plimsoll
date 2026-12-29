@@ -2,13 +2,13 @@
 
 use keel_thumb_interp::{Bus, Cpu, Fault};
 use plimsoll::stm32h723::{
-    DataCache, DmaMemory, Exception, RegisterError, Stm32h723,
+    CanLevel, DataCache, DmaMemory, Exception, RegisterError, Stm32h723,
     extra::{Adc3, Bdma, Wwdg1},
 };
 
 use crate::protocol::{
-    BUILD_ID, CMD_ISA_BATCH, ISA_CASE_SIZE, IsaCase, MAGIC, MAILBOX, MailboxHeader, PAYLOAD,
-    bytes_to_words, crc32,
+    BUILD_ID, CMD_ISA_BATCH, CMD_PERIPH_SUITE, ISA_CASE_SIZE, IsaCase, MAGIC, MAILBOX,
+    MailboxHeader, PAYLOAD, SUITE_CAN_WIRE, bytes_to_words, crc32,
 };
 
 const ITCM_BASE: u32 = 0x0000_0000;
@@ -498,6 +498,64 @@ impl SimRunner {
         ))
     }
 
+    fn pump_can_wire(&mut self) {
+        let fdcan = &mut self.board.soc.fdcan;
+        // Advance Bus-Off recovery bits for any controller that left INIT while Bus-Off.
+        for bus in [1u8, 2u8] {
+            let base = if bus == 1 { 0x4000_a000 } else { 0x4000_a400 };
+            let cccr = fdcan.read32(base + 0x18).unwrap_or(1);
+            if fdcan.bus_off(bus).unwrap_or(false) && cccr & 1 == 0 {
+                let _ = fdcan.observe_bits(bus, CanLevel::Recessive, 256);
+            } else if cccr & 1 == 0 && !fdcan.active(bus).unwrap_or(false) {
+                let _ = fdcan.observe_bits(bus, CanLevel::Recessive, 11);
+            }
+        }
+        let a1 = fdcan.active(1).unwrap_or(false);
+        let a2 = fdcan.active(2).unwrap_or(false);
+        let has1 = a1 && fdcan.read32(0x4000_a0cc).unwrap_or(0) != 0;
+        let has2 = a2 && fdcan.read32(0x4000_a4cc).unwrap_or(0) != 0;
+
+        // Both active: check whether nominal bitrates match.
+        if a1 && a2 {
+            let nbtp1 = fdcan.read32(0x4000_a01c).unwrap_or(0);
+            let nbtp2 = fdcan.read32(0x4000_a41c).unwrap_or(0);
+            if nbtp1 != nbtp2 {
+                // Mismatched bitrates: peer drives active error frames -> real Bus-Off!
+                if has1 {
+                    let _ = fdcan.tx_bit_error(1);
+                }
+                if has2 {
+                    let _ = fdcan.tx_bit_error(2);
+                }
+                return;
+            }
+            // Arbitrate between FDCAN1 and FDCAN2 by standard/extended CAN ID priority.
+            let winner = match (has1, has2) {
+                (true, true) => match (
+                    fdcan.pending(1).ok().flatten(),
+                    fdcan.pending(2).ok().flatten(),
+                ) {
+                    (Some(f1), Some(f2)) if f2.id < f1.id => Some(2u8),
+                    _ => Some(1u8),
+                },
+                (true, false) => Some(1u8),
+                (false, true) => Some(2u8),
+                (false, false) => None,
+            };
+            if let Some(tx_bus) = winner {
+                let rx_bus = if tx_bus == 1 { 2 } else { 1 };
+                if let Ok(Some(frame)) = fdcan.arbitrate_wire(tx_bus, None) {
+                    let _ = fdcan.receive_wire(rx_bus, &frame);
+                }
+            }
+        } else if has1 {
+            // FDCAN2 silent/INIT -> missing ACK climbs TEC to 128 (Error-Passive).
+            let _ = fdcan.tx_ack_error(1);
+        } else if has2 {
+            let _ = fdcan.tx_ack_error(2);
+        }
+    }
+
     pub fn exec_command(
         &mut self,
         cmd: u32,
@@ -513,6 +571,7 @@ impl SimRunner {
         self.write_dtcm_u32(MAILBOX + 8, arg0);
         self.write_dtcm_u32(MAILBOX + 12, 0);
         self.write_dtcm_u32(MAILBOX + 4, cmd);
+        let can_wire = cmd == CMD_PERIPH_SUITE && (arg0 & SUITE_CAN_WIRE != 0);
 
         for steps in 1..=20_000_000u64 {
             self.step_once()?;
@@ -521,6 +580,9 @@ impl SimRunner {
                 let _ = self.board.soc.pump_dma(&mut self.board.ram);
                 self.board.soc.advance_us(1);
                 let _ = self.board.wwdg1.advance_pclk_cycles(64);
+                if can_wire {
+                    self.pump_can_wire();
+                }
             }
             if self.read_dtcm_u32(MAILBOX + 4) == 0
                 && self.read_dtcm_u32(MAILBOX + 0x10) != before_seq
