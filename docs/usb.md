@@ -11,7 +11,9 @@ traffic, battery charging, electrical timing and OTG negotiation.
 Core reset via GRSTCTL.CSRST and FIFO flushes finish synchronously. Flushing a TX FIFO
 (`GRSTCTL.TXFFLSH` without `CSRST`) while any bound IN endpoint still has `EPENA = 1`
 returns `RegisterError::State` atomically per §§62.14.5 and 62.15.6; software must set
-`SNAK` (latching `DIEPINT.INEPNE`) and `EPDIS` first. Core reset retains GCCFG, DSPD,
+`SNAK` (latching `DIEPINT.INEPNE`) and `EPDIS` first. Global OUT NAK (`DCTL.SGONAK` /
+`CGONAK`) latches and clears `GINTSTS.GOUTNAKEFF` and gates non-SETUP OUT delivery during
+RM0468 §62.15.6 OUT endpoint teardown. Core reset retains GCCFG, DSPD,
 SDIS and the two clock gate selections per §62.14.5. Unspecified GCCFG status bits read
 as zero. GOTGINT stays clear in the absence of OTG negotiation. The host does not supply
 descriptors or choose the device address.

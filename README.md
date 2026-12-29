@@ -155,8 +155,11 @@ output and Flux comparisons also passed with
 
 ## Driver findings reproduced
 
-The Embassy probes reproduce each behavior below with unmodified `embassy-stm32 0.6.0` (and
-`embassy-usb-synopsys-otg 0.3.3`) in simulation. None has been confirmed on a board.
+The Embassy probes reproduce each behavior below with unmodified `embassy-stm32 0.6.0` and
+`embassy-usb-synopsys-otg 0.3.3` in simulation. The `OTG_HS` `SET_INTERFACE` teardown and missing
+`SD0PID` (`DATA0` toggle reset) behavior has also been confirmed on physical STM32H723VG Rev Z
+silicon with macOS xHCI (`libusb 1.0.30`); see [silicon findings](docs/silicon-findings.md). The
+remaining USART, SPI and I2C findings have not yet been tested on a board.
 
 | Probe | Behavior reproduced | Upstream status |
 | --- | --- | --- |
@@ -168,7 +171,7 @@ The Embassy probes reproduce each behavior below with unmodified `embassy-stm32 
 | [USART](probes/embassy-usart/README.md) | Status bits are copied into reserved interrupt-clear bits | Same code at [`81c866f`][embassy-main] |
 | [Peripherals](probes/embassy-peripherals/README.md#spi1) | `Spi::new_blocking_txonly` keeps full duplex, latching `OVR` on long writes; init writes reserved `IFCR` bits | Reproduced at `0.6.0` |
 | [Peripherals](probes/embassy-peripherals/README.md#i2c1) | Early `BERR`/`ARLO` emits a redundant `STOP` after `PE` reset; held `BUSY` or SCL stretch polls indefinitely without `time` | Reproduced at `0.6.0` |
-| [Peripherals](probes/embassy-peripherals/README.md#otg_hs-with-the-internal-full-speed-phy) | Repeated IN enable flushes an active FIFO (`EPENA=1`); disable skips `INEPNE`/`EPDISD` waits; OUT rearm sets `CNAK` without `EPENA` | Reproduced at `0.3.3` |
+| [Peripherals](probes/embassy-peripherals/README.md#otg_hs-with-the-internal-full-speed-phy) | Repeated IN enable flushes an active FIFO (`EPENA=1`); disable skips `INEPNE`/`EPDISD` and OUT `SGONAK`/`EPDIS` waits; OUT rearm sets `CNAK` without `EPENA`; `endpoint_set_enabled` omits `SD0PID` (`DATA0`), dropping post-`SET_INTERFACE` Bulk packets after odd counts | Reproduced at `0.3.3`; `SD0PID` and teardown **confirmed on STM32H723VG silicon** |
 
 [embassy-main]: https://github.com/embassy-rs/embassy/commit/81c866f661da0733c8bd2dcdc169420f9256dc60
 
@@ -178,6 +181,7 @@ The Embassy probes reproduce each behavior below with unmodified `embassy-stm32 
 | --- | --- |
 | [Device library](crates/plimsoll/README.md) | Register maps, GPIO/GPIOD startup, TIM2, USART DE and FDCAN recovery |
 | [Verification plan](docs/verification.md) | How to add a device, compare drivers and bound what a passing check proves |
+| [Silicon findings](docs/silicon-findings.md) | STM32H723VG Rev Z hardware behaviors, silicon-confirmed Embassy bugs and Keel fixes |
 | [SoC bus](docs/soc.md) | Unified `Stm32h723` memory map, pads, DMA, CAN banks, MPU and D-cache contracts |
 | [L1 data cache](docs/dcache.md) | 32 KiB 4-way Cortex-M7 D-cache simulation, MPU policies, DMA bypass and maintenance ops |
 | [System peripherals](docs/system-peripherals.md) | RCC/PWR clock and flash-latency rules, EXTI/SYSCFG, ADC1 and RTC backup |
