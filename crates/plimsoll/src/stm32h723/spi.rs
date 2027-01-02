@@ -184,7 +184,8 @@ impl<P: FnMut(u8) -> u8> Spi<P> {
             }
             4 | 8 | 12 if self.cr1 & SPE != 0 => return Err(State),
             4 if value <= 0xffff => self.size = value,
-            // RM0468 §55.11.3 requires the reset CRCSIZE while CRCEN is clear.
+            // RM0468 §55.11.3 & ES0491 Rev 9 §2.21.4: keep CRCSIZE at 7 (8-bit) while CRCEN
+            // is clear; CRCSIZE < 7 with TSIZE > 0 corrupts the last received byte on silicon.
             8 if value & !0x7000_01e0 == 0x0007_0007 => self.cfg1 = value,
             12 if value & !0xf7c2_8000 == 0
                 && value & MASTER != 0

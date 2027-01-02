@@ -314,6 +314,7 @@ fn canonical_suite_name(name: &str) -> &str {
         "fdcan-tim" => "suite8_fdcan_tim_crc_fp",
         "extra" => "suite9_extra_peripherals",
         "can-wire" => "suite10_can_wire",
+        "errata" => "suite11_errata_and_system",
         other => other,
     }
 }

@@ -49,12 +49,16 @@ const TXFQS: usize = 0xc4 / 4;
 const TXESC: usize = 0xc8 / 4;
 const TXBRP: usize = 0xcc / 4;
 const TXBAR: usize = 0xd0 / 4;
+const TXBCR: usize = 0xd4 / 4;
 const TXBTO: usize = 0xd8 / 4;
+const TXBCF: usize = 0xdc / 4;
 const TXBTIE: usize = 0xe0 / 4;
+const TXBCIE: usize = 0xe4 / 4;
 const TXEFC: usize = 0xf0 / 4;
 
 const HPM: u32 = 1 << 8;
 const TC: u32 = 1 << 9;
+const TCF: u32 = 1 << 10;
 const TFE: u32 = 1 << 11;
 const DRX: u32 = 1 << 19;
 const ELO: u32 = 1 << 22;
@@ -64,6 +68,7 @@ const EW: u32 = 1 << 6;
 const BO: u32 = 1 << 7;
 const ERROR_STATUS: u32 = EP | EW | BO;
 const MON: u32 = 1 << 5;
+const DAR: u32 = 1 << 6;
 const TEST_MODE: u32 = 1 << 7;
 const FDOE: u32 = 1 << 8;
 const BRSE: u32 = 1 << 9;
@@ -336,8 +341,8 @@ impl Controller {
             }
             0 | 1 | DBTP | TEST | TSCC | TSCV | TDCR | IE | ILS | ILE | GFC | SIDFC | XIDFC
             | XIDAM | HPMS | NDAT1 | NDAT2 | RXF0C | RXF0A | RXBC | RXF1C | RXF1A | RXESC
-            | TXBC | TXESC | TXBRP | TXBTO | TXBTIE | TXEFC => self.regs[reg],
-            TXBAR => 0,
+            | TXBC | TXESC | TXBRP | TXBTO | TXBCF | TXBTIE | TXBCIE | TXEFC => self.regs[reg],
+            TXBAR | TXBCR => 0,
             TXFQS if self.tx_size() == 0 => 0,
             TXFQS => {
                 let free = self.tx_size() - self.tx.fill;
@@ -364,13 +369,13 @@ impl Controller {
         let config = self.recovery_reg(0x18) & 2 != 0;
         match reg {
             CCCR => {
-                let modes = FDOE | BRSE | MON | TEST_MODE;
+                let modes = DAR | FDOE | BRSE | MON | TEST_MODE;
                 if value & !(modes | 3) != 0 {
                     return Err(Configuration);
                 }
                 if !config
-                    && (value & (FDOE | BRSE | TEST_MODE)
-                        != self.regs[CCCR] & (FDOE | BRSE | TEST_MODE)
+                    && (value & (DAR | FDOE | BRSE | TEST_MODE)
+                        != self.regs[CCCR] & (DAR | FDOE | BRSE | TEST_MODE)
                         || value & MON & !self.regs[CCCR] != 0)
                 {
                     return Err(State);
@@ -386,6 +391,7 @@ impl Controller {
                     self.regs[HPMS] = 0;
                     self.regs[TXBRP] = 0;
                     self.regs[TXBTO] = 0;
+                    self.regs[TXBCF] = 0;
                 }
             }
             NBTP => self.recovery.write32(0x1c, value)?,
@@ -395,7 +401,7 @@ impl Controller {
             }
             IE | ILS if value >> 30 == 0 => self.regs[reg] = value,
             ILE if value <= 3 => self.regs[reg] = value,
-            TXBTIE => self.regs[reg] = value,
+            TXBTIE | TXBCIE => self.regs[reg] = value,
             NDAT1 | NDAT2 => self.regs[reg] &= !value,
             TSCV => self.regs[TSCV] = 0,
             RXF0A | RXF1A => {
@@ -406,6 +412,11 @@ impl Controller {
             TXBAR => {
                 if config {
                     return Err(State);
+                }
+                // RM0468 §61.4.2 (verified on STM32H723VG Rev Z): pure Bus Monitoring mode
+                // (MON = 1 without internal loopback) inhibits TXBAR from arming TXBRP.
+                if self.regs[CCCR] & MON != 0 && !self.internal_loopback() {
+                    return Ok(());
                 }
                 let size = self.tx_size();
                 let dedicated = self.dedicated();
@@ -422,6 +433,7 @@ impl Controller {
                 }
                 self.regs[TXBRP] |= add;
                 self.regs[TXBTO] &= !add;
+                self.regs[TXBCF] &= !add;
                 // §61.4.2. The queue put index cycles past requested slots.
                 if self.queue() && self.fifo_free_mask() != 0 {
                     while self.fifo_free_mask() & (1 << put) == 0 {
@@ -430,6 +442,39 @@ impl Controller {
                 }
                 self.tx.put = put;
                 self.tx.fill += fifo_add.count_ones();
+            }
+            TXBCR => {
+                if config {
+                    return Err(State);
+                }
+                let cancel = value & self.regs[TXBRP];
+                if cancel != 0 {
+                    let dedicated = self.dedicated();
+                    let size = self.tx_size();
+                    let fifo_cancel = (u64::from(cancel) >> dedicated) as u32;
+                    self.regs[TXBRP] &= !cancel;
+                    self.regs[TXBCF] |= cancel;
+                    if fifo_cancel != 0 && size != 0 {
+                        self.tx.fill = self.tx.fill.saturating_sub(fifo_cancel.count_ones());
+                        if self.queue() {
+                            if self.fifo_free_mask() != 0 {
+                                let first = fifo_cancel.trailing_zeros();
+                                self.tx.put = first;
+                            }
+                        } else if self.tx.fill == 0 {
+                            self.tx.get = self.tx.put;
+                            self.regs[IR] |= TFE;
+                        } else {
+                            let pending_fifo = (u64::from(self.regs[TXBRP]) >> dedicated) as u32;
+                            while pending_fifo & (1 << self.tx.get) == 0 {
+                                self.tx.get = (self.tx.get + 1) % size;
+                            }
+                        }
+                    }
+                    if cancel & self.regs[TXBCIE] != 0 {
+                        self.regs[IR] |= TCF;
+                    }
+                }
             }
             IE | ILS | ILE => return Err(Configuration),
             _ => {
@@ -1208,6 +1253,28 @@ impl<const RAM_BYTES: usize> FdcanCluster<RAM_BYTES> {
     /// Repeated missing ACKs alone reach Error Passive and keep the controller on the bus.
     pub fn tx_ack_error(&mut self, bus: u8) -> Result<(), RegisterError> {
         self.tx_error(bus, true)
+    }
+
+    /// Whether the controller uses mixed dedicated TX buffers and TX FIFO (`NDTB > 0`,
+    /// `TFQS > 0`, `TFQM = 0`), which triggers ES0491 Rev 9 §2.22.2 (consecutive TX FIFO
+    /// frames can invert when a higher-priority dedicated buffer is also pending).
+    pub fn mixed_tx_fifo_erratum_active(&self, bus: u8) -> Result<bool, RegisterError> {
+        let c = &self.controllers[bus_index(bus)?];
+        Ok(c.dedicated() > 0 && c.tx_size() > 0 && !c.queue())
+    }
+
+    /// Inject an ES0491 Rev 9 §2.22.3 DAR-mode arbitration loss on ID bits 0–1.
+    /// Requires `CCCR.DAR = 1`, an active bus, and a pending TX buffer; returns the stuck
+    /// buffer index while leaving `TXBRP` armed until firmware cancels it via `TXBCR`.
+    pub fn inject_dar_arbitration_loss(&self, bus: u8) -> Result<u32, RegisterError> {
+        let c = &self.controllers[bus_index(bus)?];
+        if c.regs[CCCR] & DAR == 0 || !c.active() {
+            return Err(State);
+        }
+        let Some((slot, _)) = c.pending_id(&self.ram)? else {
+            return Err(State);
+        };
+        Ok(slot)
     }
 
     fn tx_error(&mut self, bus: u8, ack: bool) -> Result<(), RegisterError> {

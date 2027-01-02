@@ -89,6 +89,8 @@ pub(super) const PORTS: [Route; 8] = [
 const FIFO: u32 = 1 << 29;
 const TC: u32 = 64;
 const TXFE: u32 = 1 << 23;
+const ABREN: u32 = 1 << 20;
+const ONEBIT: u32 = 1 << 11;
 const DEM: u32 = 1 << 14;
 const DEP: u32 = 1 << 15;
 const PARITY: u32 = 1 << 10;
@@ -346,15 +348,17 @@ impl SerialBank {
                 }
                 p.cr1 = value;
             }
+            // RM0468 §53.8.2 & ES0491 Rev 9 §2.19.4: CR2 (including ABREN) cannot be modified
+            // while UE is set, preventing mid-reception ABREN clears.
             4 | 12 | 44 if enabled => return Err(State),
-            4 if value & !0x2_2000 == 0 => p.cr2 = value,
+            4 if value & !(ABREN | 0x2_2000) == 0 => p.cr2 = value,
             8 => {
-                if value & !(DEM | DEP | 0x1080_00c1) != 0
+                if value & !(DEM | DEP | ONEBIT | 0x1080_00c1) != 0
                     || value & (DEM | DEP) != 0 && PORTS[i].de.is_none()
                 {
                     return Err(Configuration);
                 }
-                if enabled && (p.cr3 ^ value) & (DEM | DEP) != 0 {
+                if enabled && (p.cr3 ^ value) & (DEM | DEP | ONEBIT) != 0 {
                     return Err(State);
                 }
                 p.cr3 = value;
@@ -389,6 +393,7 @@ impl SerialBank {
                 }
             }
             RxEvent::FramingError => p.flags |= 2,
+            // ES0491 Rev 9 §2.19.5: START-bit noise sets ISR.NE even when CR3.ONEBIT = 1.
             RxEvent::Noise => p.flags |= 4,
             RxEvent::Frame8E2(bits) => {
                 if p.cr1 & PARITY == 0 || p.cr2 & 0x2000 == 0 || bits & !0xffe != 0 {

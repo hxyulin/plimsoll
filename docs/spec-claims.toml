@@ -127,11 +127,55 @@ evidence = [
 id = "system-crs-dbgmcu-octospim"
 spec = "RM0468 Rev 3 §§9.8, 26.5, 65.5.7"
 module = "crates/plimsoll/src/stm32h723/soc/system.rs"
-status = "sim-only"
-summary = "CRS trimming registers, OCTOSPIM pin-manager muxing and DBGMCU APB4FZ1 IWDG debug freeze are modeled in host tests without a dedicated Kani proof or silicon capture."
+status = "silicon-verified"
+summary = "CRS trimming registers (including RM0468 §9.8.2 CFGR write-protection while CEN=1), OCTOSPIM pin-manager resets/muxing, and DBGMCU APB4FZ1 IWDG debug freeze match STM32H723VG Rev Z silicon bit-for-bit."
 evidence = [
+    "probes/hw-diff::errata:0xb040",
+    "probes/hw-diff::errata:0xb041",
+    "probes/hw-diff::errata:0xb042",
+    "probes/hw-diff::errata:0xb043",
+    "probes/hw-diff::errata:0xb044",
+    "probes/hw-diff::errata:0xb045",
+    "probes/hw-diff::errata:0xb046",
+    "probes/hw-diff::errata:0xb047",
+    "probes/hw-diff::errata:0xb048",
+    "probes/hw-diff::errata:0xb049",
+    "crates/plimsoll/tests/errata_es0491.rs",
     "crates/plimsoll/tests/soc_peripherals.rs",
     "crates/plimsoll/tests/soc_bus.rs",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "es0491-revz-errata-guardrails"
+spec = "ES0491 Rev 9 §§2.1.1, 2.5.1, 2.19.3–5, 2.21.3–4, 2.22.2–3; RM0468 Rev 3 §§61.4.2, 61.5.40–42"
+module = "crates/plimsoll/src/stm32h723/soc/fdcan_bank.rs"
+status = "silicon-verified"
+summary = "STM32H723VG Rev Z errata and guardrails — SPI TXP IRQ while SPE=0 (§2.21.3), SPI CFG1.CRCSIZE=7 enforcement (§2.21.4), FDCAN pure MON TXBAR inhibition, DAR+TXBCR/TXBCF/IR.TCF cancellation (§2.22.3), mixed dedicated+FIFO hazard check (§2.22.2), USART CR2.ABREN/CR3.ONEBIT (§§2.19.4–5), and MPU External RAM speculative-access guard (§2.1.1) — match silicon bit-for-bit."
+evidence = [
+    "probes/hw-diff::errata:0xb001",
+    "probes/hw-diff::errata:0xb002",
+    "probes/hw-diff::errata:0xb003",
+    "probes/hw-diff::errata:0xb004",
+    "probes/hw-diff::errata:0xb010",
+    "probes/hw-diff::errata:0xb011",
+    "probes/hw-diff::errata:0xb012",
+    "probes/hw-diff::errata:0xb013",
+    "probes/hw-diff::errata:0xb014",
+    "probes/hw-diff::errata:0xb015",
+    "probes/hw-diff::errata:0xb016",
+    "probes/hw-diff::errata:0xb017",
+    "probes/hw-diff::errata:0xb018",
+    "probes/hw-diff::errata:0xb019",
+    "probes/hw-diff::errata:0xb01a",
+    "probes/hw-diff::errata:0xb020",
+    "probes/hw-diff::errata:0xb021",
+    "probes/hw-diff::errata:0xb022",
+    "probes/hw-diff::errata:0xb030",
+    "probes/hw-diff::errata:0xb031",
+    "probes/hw-diff::errata:0xb032",
+    "probes/hw-diff::errata:0xb033",
+    "crates/plimsoll/tests/errata_es0491.rs",
     "probes/svd-audit",
 ]
 

@@ -135,7 +135,7 @@ checkout and check silicon, HAL or compiler agreement.
 | Command | Scope |
 | --- | --- |
 | `KEEL=/path/to/keel just hw-conformance` | [Hardware differential probe](probes/hw-conformance/README.md): 244 bare-metal observations verified bit-for-bit (244/244) on STM32H723VG Rev Z silicon |
-| `cd probes/hw-diff/host && cargo run --release -- all --ssh <host>` | [Full silicon differential suite & ISA fuzzer](probes/hw-diff/README.md): 224 deep peripheral observations across 10 suites (30 ms) + 131,072 randomized Cortex-M7 snippets verified bit-for-bit on STM32H723VG Rev Z (~40,000 cases/s via persistent Verlet MEM-AP bridge + 400 MHz turbo stream) |
+| `cd probes/hw-diff/host && cargo run --release -- all --ssh <host>` | [Full silicon differential suite & ISA fuzzer](probes/hw-diff/README.md): 256 deep peripheral & ES0491 errata observations across 11 suites + 229,376 randomized 13-category Cortex-M7 snippets verified bit-for-bit on STM32H723VG Rev Z (~27–41k cases/s via persistent Verlet MEM-AP bridge + 400 MHz turbo stream) |
 | `KEEL=/path/to/keel just embassy-peripherals` | [Embassy peripheral replay](probes/embassy-peripherals/README.md) for SPI, I2C, ADC1, PWM, EXTI, USB and IWDG with fault injection |
 | `KEEL=/path/to/keel just embassy-usart` | [Embassy USART replay](probes/embassy-usart/README.md) with full duplex, cancellation, missed wakeups and DMA errors |
 | `KEEL=/path/to/keel just embassy-can` | [Embassy CAN replay](probes/embassy-can/README.md) with FIFO retries, recovery, FD and a missed setup notification |

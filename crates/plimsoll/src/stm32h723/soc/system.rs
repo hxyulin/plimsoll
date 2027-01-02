@@ -133,6 +133,24 @@ impl Mpu {
         }
     }
 
+    /// Whether unmapped External RAM (`0x6000_0000..=0x9fff_ffff`, FMC/OCTOSPI default
+    /// cacheable range) is guarded against Cortex-M7 speculative linefills and fetches
+    /// (ST AN4838 §4.3, ES0491 Rev 9 §2.1.1).
+    pub fn speculative_external_ram_guarded(&self) -> bool {
+        if self.ctrl & 1 == 0 {
+            return false;
+        }
+        [
+            0x6000_0000u32,
+            0x7000_0000,
+            0x8000_0000,
+            0x9000_0000,
+            0x9fff_ffe0,
+        ]
+        .into_iter()
+        .all(|addr| !self.is_cacheable(addr) && !self.allows(addr, MpuAccess::Execute, true))
+    }
+
     fn read(&self, addr: u32) -> Result<u32, RegisterError> {
         Ok(match addr {
             0xe000_ed90 => 16 << 8,
@@ -540,6 +558,9 @@ impl SystemBlock {
             0xe000_ed90..=0xe000_eda0 => self.mpu.write(addr, v)?,
             0x4802_1800..=0x4802_1810 => self.rng.write(addr, v)?,
             0x4000_8400 => self.crs.cr = masked(v, 0x3f6f)?,
+            // RM0468 §9.8.2 (verified on STM32H723VG Rev Z): CRS_CFGR is write-protected
+            // (writes ignored) while CRS_CR.CEN (bit 5) is set.
+            0x4000_8404 if self.crs.cr & (1 << 5) != 0 => {}
             0x4000_8404 if v >> 28 & 3 == 3 => return Err(Configuration),
             0x4000_8404 => self.crs.cfgr = masked(v, 0xb7ff_ffff)?,
             0x4000_840c => {

@@ -8,7 +8,7 @@ pub const MAILBOX: u32 = 0x2000_0000;
 pub const PAYLOAD: u32 = 0x2000_0100;
 
 pub const MAGIC: u32 = 0x4857_4431; // "HWD1"
-pub const BUILD_ID: u32 = 0x0001_000a;
+pub const BUILD_ID: u32 = 0x0001_000b;
 
 #[allow(dead_code)]
 pub const CMD_PING: u32 = 1;
@@ -31,7 +31,8 @@ pub const SUITE_DCACHE_ADV: u32 = 1 << 7;
 pub const SUITE_FDCAN_TIM: u32 = 1 << 8;
 pub const SUITE_EXTRA: u32 = 1 << 9;
 pub const SUITE_CAN_WIRE: u32 = 1 << 10;
-pub const SUITE_ALL: u32 = 0x3ff;
+pub const SUITE_ERRATA: u32 = 1 << 11;
+pub const SUITE_ALL: u32 = 0x3ff | SUITE_ERRATA;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailboxHeader {
@@ -365,6 +366,38 @@ pub fn record_name(id: u32) -> &'static str {
         0xa045 => "can-wire: post-BO FDCAN2 RXF0S",
         0xa046 => "can-wire: post-BO fresh ID 0x121 (no stale 0x120)",
         0xa047 => "can-wire: post-BO fresh word 0",
+        0xb001 => "errata: ES0491 2.21.3 SPI1 SR.TXP while SPE=0",
+        0xb002 => "errata: ES0491 2.21.3 SPI1 TXP pends NVIC IRQ 35 while SPE=0",
+        0xb003 => "errata: ES0491 2.21.3 SPI1 NVIC IRQ 35 clears after TXPIE=0",
+        0xb004 => "errata: ES0491 2.21.4 SPI1 CFG1.CRCSIZE reset=7",
+        0xb010 => "errata: ES0491 2.22.3 FDCAN1 CCCR.DAR=1",
+        0xb011 => "errata: ES0491 2.22.3 FDCAN1 TXBRP armed",
+        0xb012 => "errata: ES0491 2.22.3 FDCAN1 TXBCR sets TXBCF",
+        0xb013 => "errata: ES0491 2.22.3 FDCAN1 TXBCR clears TXBRP",
+        0xb014 => "errata: ES0491 2.22.3 FDCAN1 TXBCIE raises IR.TCF",
+        0xb015 => "errata: ES0491 2.22.2 FDCAN1 mixed dedicated+FIFO RX[0] ID",
+        0xb016 => "errata: ES0491 2.22.2 FDCAN1 mixed dedicated+FIFO RX[1] ID",
+        0xb017 => "errata: ES0491 2.22.2 FDCAN1 mixed dedicated+FIFO RX[2] ID",
+        0xb018 => "errata: ES0491 2.22.3 FDCAN1 TXBCF == 0 before TXBCR",
+        0xb019 => "errata: ES0491 2.22.3 FDCAN1 IR.TCF == 0 before TXBCR",
+        0xb01a => "errata: FDCAN1 pure MON ignores TXBAR (TXBRP == 0)",
+        0xb020 => "errata: ES0491 2.19.4 USART3 CR2.ABREN readback",
+        0xb021 => "errata: ES0491 2.19.5 USART3 CR3.ONEBIT readback",
+        0xb022 => "errata: ES0491 2.19.4 USART3 CR1 UE|RE|TE",
+        0xb030 => "errata: ES0491 2.1.1 MPU region 6 External RAM base",
+        0xb031 => "errata: ES0491 2.1.1 MPU region 6 Strongly-Ordered XN RASR",
+        0xb032 => "errata: ES0491 2.1.1 MPU region 7 External RAM base",
+        0xb033 => "errata: ES0491 2.1.1 MPU region 7 Strongly-Ordered XN RASR",
+        0xb040 => "errata: CRS.CR reset 0x2000",
+        0xb041 => "errata: CRS.CFGR reset 0x2022_bb7f",
+        0xb042 => "errata: CRS.CR AUTOTRIMEN|CEN readback",
+        0xb043 => "errata: CRS.CFGR write while CEN=0 readback",
+        0xb049 => "errata: CRS.CFGR write ignored while CEN=1",
+        0xb044 => "errata: DBGMCU.APB4FZ1 IWDG1 freeze bit",
+        0xb045 => "errata: OCTOSPIM.CR reset 0",
+        0xb046 => "errata: OCTOSPIM.P1CR reset 0x0301_0111",
+        0xb047 => "errata: OCTOSPIM.P2CR reset 0x0705_0333",
+        0xb048 => "errata: OCTOSPIM.CR MUXEN readback",
         _ => "unknown",
     }
 }

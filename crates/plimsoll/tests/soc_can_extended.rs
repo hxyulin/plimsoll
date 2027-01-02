@@ -474,7 +474,8 @@ fn three_controllers_exchange_the_winner_and_a_disconnected_controller_retries()
     let result = CanBus::arbitrate(&mut [(&mut a, 1), (&mut b, 2), (&mut c, 3)], Some(external));
     assert_eq!(result.unwrap().unwrap().0, Some(0));
     assert_eq!(a.read32(B + 0x40), Ok(7));
-    assert_eq!(b.read32(BASES[1] + 0xcc), Ok(1));
+    // Verified on STM32H723VG Rev Z: pure MON = 1 ignores TXBAR, keeping TXBRP == 0.
+    assert_eq!(b.read32(BASES[1] + 0xcc), Ok(0));
     assert_eq!(c.read32(BASES[2] + 0xcc), Ok(1));
     assert_eq!(b.read32(BASES[1] + 0xa4).unwrap() & 127, 0);
     assert_eq!(c.read32(BASES[2] + 0xa4).unwrap() & 127, 1);

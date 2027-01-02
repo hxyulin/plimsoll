@@ -1,10 +1,11 @@
 # STM32H723VG Rev Z silicon and simulator findings
 
 Findings collected by running [hw-conformance](../probes/hw-conformance/README.md) (244/244),
-[hw-diff](../probes/hw-diff/README.md) (224/224 peripheral observations plus 196,608 randomized
-Cortex-M7 snippets at ~41,000 cases/s), and live `libusb-1.0` host tests on a physical
-STM32H723VG Rev Z board (`DBGMCU_IDC = 0x1001_6483`, `CPUID = 0x411f_c272`, 1024 KiB flash,
-internal LDO, Horco CMSIS-DAP `ef1a:74e5` at 10 MHz SWD).
+[hw-diff](../probes/hw-diff/README.md) (256/256 peripheral & ES0491 errata observations across
+11 suites plus 229,376 randomized 13-category Cortex-M7 snippets at ~27–41k cases/s), and live
+`libusb-1.0` host tests on a physical STM32H723VG Rev Z board (`DBGMCU_IDC = 0x1001_6483`,
+`CPUID = 0x411f_c272`, 1024 KiB flash, internal LDO, verified over Horco CMSIS-DAP `ef1a:74e5`
+at 10 MHz SWD and Leister Probe CMSIS-DAP `1209:0001` at 20 MHz SWD).
 
 ## Upstream Embassy driver bugs
 
@@ -38,6 +39,15 @@ is now modeled and regression-tested:
 - **`WWDG1` free-running downcounter:** Once `RCC_APB3ENR.WWDG1EN` is set, the counter runs
   continuously and latches `SR.EWIF = 1` at `0x40` even while `CR.WDGA = 0`.
 - **`USB_OTG_HS.GHWCFG4` reset value:** Observed as `0xe3f0_0030` directly on STM32H723VG Rev Z.
+- **`CRS.CFGR` write protection while `CRS.CR.CEN = 1` (RM0468 §9.8.2):** On Rev Z silicon,
+  writes to `CRS_CFGR` (`0x4000_8404`) are silently ignored whenever `CRS_CR.CEN` (bit 5) is set;
+  `CRS_CFGR` must be written while `CEN = 0`.
+- **`FDCAN` pure Bus Monitoring mode ignores `TXBAR` (RM0468 §61.4.2):** When `CCCR.MON = 1`
+  without internal loopback (`TEST.LBCK = 0`), writing `TXBAR` leaves `TXBRP = 0` on Rev Z
+  silicon, whereas normal mode arms `TXBRP` and `TXBCR` sets `TXBCF` + `IR.TCF`.
+- **ES0491 Rev 9 §2.21.3 confirmed on Rev Z:** Enabling `SPI1.IER.TXPIE` while `SPE = 0`
+  immediately asserts `NVIC_ISPR` for IRQ 35 because `SR.TXP = 1` while disabled; clearing
+  `SPI1.IER` requires an APB2 readback barrier before `NVIC_ICPR` (Arm AN321).
 - **Cortex-M7 `BASEPRI` priority bits:** STM32H723 implements the top 4 bits (`[7:4]`); bits
   `[3:0]` read as zero (fixed in Keel `e3a4ec5b7`).
 - **Cortex-M7 L1 D-cache:** Flash literal pools (`0x0800_xxxx`) allocate into L1 D-cache unless

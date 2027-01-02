@@ -6,6 +6,9 @@ use crate::{NVIC_STATE, dsb_isb, read16, read32, read64, write8, write16, write3
 
 const RCC: u32 = 0x5802_4400;
 const PWR: u32 = 0x5802_4800;
+const CRS: u32 = 0x4000_8400;
+const DBGMCU_APB4FZ1: u32 = 0x5c00_1054;
+const OCTOSPIM: u32 = 0x5200_b400;
 const EXTI: u32 = 0x5800_0000;
 const SYSCFG: u32 = 0x5800_0400;
 const GPIOB: u32 = 0x5802_0400;
@@ -116,6 +119,7 @@ fn ensure_clocks() {
     write32(RCC + 0x54, (1 << 20) | (1 << 8));
 
     // Enable peripheral clock gates.
+    write32(RCC + 0xd4, 1 << 21); // OCTOSPIM
     write32(RCC + 0xd8, (1 << 25) | (1 << 5) | 3); // USB1, ADC12, DMA1, DMA2
     write32(RCC + 0xdc, (1 << 29) | (1 << 6)); // SRAM1, RNG
     write32(RCC + 0xe0, (1 << 24) | (1 << 21) | (1 << 19) | (1 << 3)); // ADC3, BDMA, CRC, GPIOD
@@ -124,7 +128,7 @@ fn ensure_clocks() {
         RCC + 0xe8,
         (1 << 21) | (1 << 20) | (1 << 18) | (1 << 17) | (1 << 15) | (1 << 14) | 0x4b,
     ); // I2C1, UART5, USART3, USART2, SPI3, SPI2, TIM12/5/3/2
-    write32(RCC + 0xec, 1 << 8); // FDCAN
+    write32(RCC + 0xec, (1 << 8) | (1 << 1)); // FDCAN, CRS
     write32(RCC + 0xf0, (1 << 12) | 1); // SPI1, TIM1
     write32(RCC + 0xf4, (1 << 16) | (1 << 1)); // RTCAPB, SYSCFG
     dsb_isb();
@@ -165,6 +169,9 @@ pub fn run_periph_suites(buf_addr: u32, mask: u32) -> (u32, u32) {
     }
     if mask & (1 << 10) != 0 {
         suite10_can_wire(&mut log);
+    }
+    if mask & (1 << 11) != 0 {
+        suite11_errata_and_system(&mut log);
     }
     let crc = crate::crc32_mem(buf_addr, log.count * 8);
     (log.count, crc)
@@ -1680,4 +1687,163 @@ fn suite10_can_wire(log: &mut Log) {
 
     // Leave FDCAN in clean reset state.
     pulse_reset(0x94, 1 << 8);
+}
+
+// ============================================================================
+// Suite 11: STM32H723VG Rev Z ES0491 errata & CRS/DBGMCU/OCTOSPIM silicon checks
+// ============================================================================
+fn suite11_errata_and_system(log: &mut Log) {
+    // 11a. ES0491 Rev 9 §2.21.3: SPI TXP interrupt asserts NVIC IRQ 35 even while SPE == 0.
+    //      ES0491 Rev 9 §2.21.4: SPI CFG1 resets CRCSIZE to 7 (8-bit safe default).
+    pulse_reset(0x98, 1 << 12); // SPI1RST
+    write32(NVIC_ICER + 4, 1 << 3); // mask IRQ 35 (SPI1)
+    write32(NVIC_ICPR + 4, 1 << 3);
+    dsb_isb();
+    log.push(0xb001, read32(SPI1 + 0x14) & 2); // SR.TXP == 1 while SPE == 0
+    write32(SPI1 + 0x10, 2); // IER.TXPIE = 1 with SPE == 0
+    dsb_isb();
+    log.push(0xb002, (read32(NVIC_ISPR + 4) >> 3) & 1); // NVIC IRQ 35 pended!
+    write32(SPI1 + 0x10, 0);
+    let _ = read32(SPI1 + 0x10); // flush APB2 write before clearing PPB NVIC_ICPR (Arm AN321)
+    dsb_isb();
+    write32(NVIC_ICPR + 4, 1 << 3);
+    dsb_isb();
+    log.push(0xb003, (read32(NVIC_ISPR + 4) >> 3) & 1); // cleared cleanly
+    log.push(0xb004, (read32(SPI1 + 0x08) >> 16) & 0x1f); // CFG1.CRCSIZE == 7
+
+    // 11b. ES0491 Rev 9 §2.22.3: FDCAN CCCR.DAR + Bus Monitoring TXBAR ignore +
+    //      TXBCR/TXBCF/TXBCIE cancellation of an armed TXBRP slot (no peer ACK -> stays pending
+    //      until TXBCR cancels it).
+    pulse_reset(0x94, 1 << 8); // FDCANRST (keeps FDCAN2/3 in INIT -> silent bus)
+    write32(FDCAN1 + 0x18, 1);
+    let _ = poll(FDCAN1 + 0x18, 1, 1, 200_000);
+    write32(FDCAN1 + 0x18, 3); // INIT | CCE
+    write32(FDCAN1 + 0x18, 3 | (1 << 6) | (1 << 5)); // INIT | CCE | DAR | MON
+    write32(FDCAN1 + 0x1c, 0x0000_0503);
+    write32(FDCAN1 + 0xc0, (2 << 16) | 0x180); // 2 dedicated TX buffers at RAM + 0x180
+    write32(FDCAN1 + 0xc8, 0); // 8-byte TX elements
+    write32(FDCAN1 + 0xe4, 1); // TXBCIE bit 0
+    write32(FDCAN1 + 0x50, 0x3fff_ffff); // clear IR
+    write32(FDCAN1 + 0x18, (1 << 6) | (1 << 5)); // leave INIT/CCE with DAR | MON
+    let _ = poll(FDCAN1 + 0x18, 1, 0, 200_000);
+    log.push(0xb010, (read32(FDCAN1 + 0x18) >> 6) & 1); // CCCR.DAR == 1
+    write32(FDCAN1 + 0xd0, 1); // TXBAR ignored in pure MON mode (Rev Z verified)
+    dsb_isb();
+    log.push(0xb01a, read32(FDCAN1 + 0xcc) & 1); // TXBRP stays 0 in MON
+    // Switch to normal mode (DAR=0, MON=0) so TXBAR arms TXBRP and missing ACK holds it pending.
+    write32(FDCAN1 + 0x18, (1 << 6) | (1 << 5) | 1); // enter INIT keeping DAR|MON
+    let _ = poll(FDCAN1 + 0x18, 1, 1, 200_000);
+    write32(FDCAN1 + 0x18, (1 << 6) | (1 << 5) | 3); // enable CCE
+    write32(FDCAN1 + 0x18, 3); // clear DAR & MON while CCE == 1
+    write32(FDCAN1 + 0x50, 0x3fff_ffff);
+    write32(FDCAN1 + 0x18, 0);
+    let _ = poll(FDCAN1 + 0x18, 1, 0, 200_000);
+    write32(CAN_RAM + 0x180, 0x101 << 18);
+    write32(CAN_RAM + 0x184, 4 << 16);
+    write32(CAN_RAM + 0x188, 0xdada_0101);
+    write32(FDCAN1 + 0xd0, 1); // TXBAR bit 0
+    log.push(0xb011, poll(FDCAN1 + 0xcc, 1, 1, 200_000)); // TXBRP bit 0 == 1
+    log.push(0xb018, read32(FDCAN1 + 0xdc) & 1); // TXBCF bit 0 == 0 before TXBCR
+    log.push(0xb019, (read32(FDCAN1 + 0x50) >> 10) & 1); // IR.TCF == 0 before TXBCR
+    write32(FDCAN1 + 0xd4, 1); // TXBCR bit 0: cancel pending buffer
+    log.push(0xb012, poll(FDCAN1 + 0xdc, 1, 1, 200_000)); // TXBCF bit 0 == 1
+    log.push(0xb013, read32(FDCAN1 + 0xcc) & 1); // TXBRP bit 0 cleared -> 0
+    log.push(0xb014, (read32(FDCAN1 + 0x50) >> 10) & 1); // IR.TCF == 1
+
+    // 11c. ES0491 Rev 9 §2.22.2: FDCAN mixed dedicated TX buffer (NDTB=1, ID 0x100) +
+    //      TX FIFO (TFQS=2, TFQM=0, slots 1=0x300, 2=0x200) in internal loopback.
+    pulse_reset(0x94, 1 << 8);
+    write32(FDCAN1 + 0x18, 1);
+    let _ = poll(FDCAN1 + 0x18, 1, 1, 200_000);
+    write32(FDCAN1 + 0x18, 3);
+    write32(FDCAN1 + 0x18, 3 | (1 << 7) | (1 << 5)); // INIT | CCE | TEST | MON
+    write32(FDCAN1 + 0x10, 1 << 4); // TEST.LBCK = 1
+    write32(FDCAN1 + 0x1c, 0x0000_0503);
+    write32(FDCAN1 + 0x80, 0); // GFC: accept all into RXF0
+    write32(FDCAN1 + 0xa0, (4 << 16) | 0x000); // RXF0: 4 slots at 0x000
+    write32(FDCAN1 + 0xbc, 0); // 8-byte RX elements (stride 16)
+    write32(FDCAN1 + 0xc0, (2 << 24) | (1 << 16) | 0x180); // NDTB=1, TFQS=2, TFQM=0
+    write32(FDCAN1 + 0xc8, 0); // 8-byte TX elements (stride 16)
+    write32(FDCAN1 + 0x18, (1 << 7) | (1 << 5)); // start internal loopback
+    let _ = poll(FDCAN1 + 0x18, 1, 0, 200_000);
+    // Dedicated buf 0: high-priority 0x100.
+    write32(CAN_RAM + 0x180, 0x100 << 18);
+    write32(CAN_RAM + 0x184, 4 << 16);
+    write32(CAN_RAM + 0x188, 0x0000_0100);
+    // TX FIFO slot 1 (head): 0x300.
+    write32(CAN_RAM + 0x190, 0x300 << 18);
+    write32(CAN_RAM + 0x194, 4 << 16);
+    write32(CAN_RAM + 0x198, 0x0000_0300);
+    // TX FIFO slot 2 (next): 0x200.
+    write32(CAN_RAM + 0x1a0, 0x200 << 18);
+    write32(CAN_RAM + 0x1a4, 4 << 16);
+    write32(CAN_RAM + 0x1a8, 0x0000_0200);
+    write32(FDCAN1 + 0xd0, 0b111); // arm dedicated + both FIFO slots together
+    let _ = poll(FDCAN1 + 0xa4, 0x7f, 3, 2_000_000);
+    log.push(0xb015, (read32(CAN_RAM + 0x000) >> 18) & 0x7ff);
+    log.push(0xb016, (read32(CAN_RAM + 0x010) >> 18) & 0x7ff);
+    log.push(0xb017, (read32(CAN_RAM + 0x020) >> 18) & 0x7ff);
+    pulse_reset(0x94, 1 << 8);
+
+    // 11d. ES0491 Rev 9 §§2.19.4 & 2.19.5: USART3 CR2.ABREN & CR3.ONEBIT while UE == 0.
+    pulse_reset(0x90, 1 << 18); // USART3RST
+    write32(USART3 + 0x04, 1 << 20); // CR2.ABREN = 1
+    write32(USART3 + 0x08, 1 << 11); // CR3.ONEBIT = 1
+    write32(USART3 + 0x0c, 0x100); // BRR
+    log.push(0xb020, read32(USART3 + 0x04));
+    log.push(0xb021, read32(USART3 + 0x08));
+    write32(USART3 + 0x00, 0x0d); // UE | RE | TE
+    log.push(0xb022, read32(USART3 + 0x00) & 0x0d);
+    pulse_reset(0x90, 1 << 18);
+
+    // 11e. ES0491 Rev 9 §2.1.1 / AN4838: MPU External RAM speculative-access guard regions
+    //      (0x6000_0000 and 0x8000_0000, 512 MiB each, XN=1, AP=000, Strongly-Ordered).
+    let ext_guard_rasr: u32 = (1 << 28) | (28 << 1) | 1; // 0x1000_0039
+    write32(MPU + 0x04, 0); // disable MPU during update
+    write32(MPU + 0x08, 6);
+    write32(MPU + 0x0c, 0x6000_0000);
+    write32(MPU + 0x10, ext_guard_rasr);
+    write32(MPU + 0x08, 7);
+    write32(MPU + 0x0c, 0x8000_0000);
+    write32(MPU + 0x10, ext_guard_rasr);
+    write32(MPU + 0x04, 5); // PRIVDEFENA | ENABLE
+    dsb_isb();
+    write32(MPU + 0x08, 6);
+    log.push(0xb030, read32(MPU + 0x0c) & !0x1f);
+    log.push(0xb031, read32(MPU + 0x10));
+    write32(MPU + 0x08, 7);
+    log.push(0xb032, read32(MPU + 0x0c) & !0x1f);
+    log.push(0xb033, read32(MPU + 0x10));
+    // Clean up temporary regions 6 & 7 and disable MPU.
+    write32(MPU + 0x04, 0);
+    write32(MPU + 0x08, 6);
+    write32(MPU + 0x10, 0);
+    write32(MPU + 0x08, 7);
+    write32(MPU + 0x10, 0);
+    dsb_isb();
+
+    // 11f. CRS, DBGMCU_APB4FZ1, and OCTOSPIM reset & write/readback on silicon.
+    pulse_reset(0x94, 1 << 1); // CRSRST
+    pulse_reset(0x7c, 1 << 21); // IOMNGRRST (OCTOSPIM)
+    log.push(0xb040, read32(CRS + 0x00)); // CRS.CR reset = 0x2000
+    log.push(0xb041, read32(CRS + 0x04)); // CRS.CFGR reset = 0x2022_bb7f
+    write32(CRS + 0x04, 0x2022_bb70); // writable while CEN == 0
+    log.push(0xb043, read32(CRS + 0x04));
+    write32(CRS + 0x00, 0x2060); // AUTOTRIMEN | CEN
+    log.push(0xb042, read32(CRS + 0x00));
+    write32(CRS + 0x04, 0x2022_bb7f); // RM0468 §9.8.2: ignored while CEN == 1
+    log.push(0xb049, read32(CRS + 0x04)); // stays 0x2022_bb70
+    pulse_reset(0x94, 1 << 1);
+
+    let saved_fz = read32(DBGMCU_APB4FZ1);
+    write32(DBGMCU_APB4FZ1, 1 << 18); // IWDG1 freeze bit
+    log.push(0xb044, read32(DBGMCU_APB4FZ1) & (1 << 18));
+    write32(DBGMCU_APB4FZ1, saved_fz);
+
+    log.push(0xb045, read32(OCTOSPIM + 0x00)); // CR reset = 0
+    log.push(0xb046, read32(OCTOSPIM + 0x04)); // P1CR reset = 0x0301_0111
+    log.push(0xb047, read32(OCTOSPIM + 0x08)); // P2CR reset = 0x0705_0333
+    write32(OCTOSPIM + 0x00, 1); // MUXEN = 1
+    log.push(0xb048, read32(OCTOSPIM + 0x00));
+    pulse_reset(0x7c, 1 << 21);
 }

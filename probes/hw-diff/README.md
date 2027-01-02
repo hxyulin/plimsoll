@@ -8,7 +8,7 @@ SWD, with automatic CLI `probe-rs` fallback) and runs the exact same flash image
 
 ## What it verifies
 
-1. **Deep Peripheral Differential Suites (`hw-diff periph`, 224 observations across 10 suites):**
+1. **Deep Peripheral & ES0491 Errata Differential Suites (`hw-diff periph`, 256 observations across 11 suites):**
    - `reset` (bit 0): RCC reset-value sweep across RCC, PWR, SYSCFG, GPIOD, CRC, TIM1/2/3/5/12,
      SPI1–3, I2C1, USART2/3/UART5, DMA1/2, DMAMUX1, FDCAN1–3 (`XIDAM` at `0x90`), ADC1, RNG,
      USB `GHWCFG4`, MPU, and SCB `CCSIDR`.
@@ -46,6 +46,13 @@ SWD, with automatic CLI `probe-rs` fallback) and runs the exact same flash image
      stall (`ECR.TEC == 128`, `PSR.EP == 1`) + stale-frame purge, and mismatched-bitrate
      physical Bus-Off (`PSR.BO == 1`, `CCCR.INIT == 1`, `IR.BO == 1`) + 128×11 recessive
      recovery.
+   - `errata` (bit 11): STM32H723VG Rev Z ES0491 Rev 9 errata & system-block silicon suite
+     (32 observations): `SPI1` `TXP` IRQ pending while `SPE = 0` (§2.21.3) and `CFG1.CRCSIZE = 7`
+     (§2.21.4), `FDCAN1` `CCCR.DAR` + pure `MON` `TXBAR` inhibition + `TXBCR`/`TXBCF`/`IR.TCF`
+     cancellation (§2.22.3) and mixed dedicated + TX FIFO loopback (§2.22.2), `USART3`
+     `CR2.ABREN` + `CR3.ONEBIT` (§§2.19.4–5), MPU External RAM Strongly-Ordered XN guard regions
+     (§2.1.1 / AN4838), and `CRS` (`CFGR` write-protection while `CEN = 1`), `DBGMCU.APB4FZ1`,
+     and `OCTOSPIM` reset/mux readbacks.
 2. **High-Throughput Streaming Cortex-M7 ISA Fuzzer (`hw-diff stream` & `hw-diff isa`):**
    - Shares the `#![no_std]` crate `probes/hw-diff/gen` between host and bare-metal guest.
    - `hw-diff stream` sends a 16-byte `(seed, category, count)` descriptor once per 16,384-case
