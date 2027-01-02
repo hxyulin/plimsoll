@@ -5,7 +5,7 @@
   <a href="Cargo.toml"><img alt="Rust 1.100.1 or newer" src="https://img.shields.io/badge/rustc-1.100.1%2B-dea584?logo=rust"></a>
   <a href="crates/plimsoll/Cargo.toml"><img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-0-brightgreen"></a>
   <a href="Cargo.toml"><img alt="Forbid unsafe code" src="https://img.shields.io/badge/unsafe-forbidden-brightgreen"></a>
-  <a href="proofs"><img alt="25 Kani proof suites" src="https://img.shields.io/badge/Kani_proofs-25_suites-blue"></a>
+  <a href="proofs"><img alt="31 Kani proof suites" src="https://img.shields.io/badge/Kani_proofs-31_suites-blue"></a>
 </p>
 <p align="center">
   <a href="crates/plimsoll/README.md">Device Library</a> ·
@@ -86,10 +86,11 @@ repository hooks run with `prek run --all-files`.
 | `just test` | All peripheral register, SoC and interrupt integration tests |
 | `cargo test --locked --test gpio` | GPIO byte lanes, conflict priority and rejected accesses |
 | `just svd-audit` | [SVD and metapac audit](probes/svd-audit/README.md) of 52 peripheral bases, 765 register offsets, 576 RCC bits, NVIC vectors and DMAMUX routes |
+| `just spec-audit` | [Specification claim matrix](docs/spec-claims.toml) cross-checking 51 claims against all 31 proof suites, 88 Kani harnesses, 34 peripheral modules and 78 silicon differential observations |
 
 ### Formal proofs (Kani)
 
-Twenty-five standalone proof files (50 harnesses) check peripheral invariants over symbolic
+Thirty-one standalone proof files (88 harnesses) check peripheral invariants over symbolic
 domains without building a guest image.
 
 | Command | Property checked |
@@ -118,7 +119,13 @@ domains without building a guest image.
 | `just prove-dcache` | [L1 D-cache](docs/dcache.md) set/way decoding, dirty writeback before refill and maintenance isolation |
 | `just prove-dma-general` | [DMA1/DMA2](docs/soc.md#dma) double-buffer alternation, active-target protection and FIFO byte conservation |
 | `just prove-can-extended` | [FDCAN](docs/soc.md#can) 11/29-bit arbitration total order and Error-Passive missing-ACK TEC ceiling |
-| `just prove-nvic-basepri` | [NVIC](docs/nvic.md) `BASEPRI`/`FAULTMASK`/`PRIMASK` and `PRIGROUP` preemption invariants |
+| `just prove-nvic-basepri` | [NVIC](docs/nvic.md) `BASEPRI`/`FAULTMASK`/`PRIMASK`, `PRIGROUP` nesting, atomic tail-chaining and `ICSR` invariants |
+| `just prove-octospi` | [OCTOSPI](docs/serial-buses.md#octospi) busy lock, indirect/memory-mapped transitions and FIFO byte conservation |
+| `just prove-adc3` | [ADC3](docs/extra-peripherals.md#adc3) calibration, resolution masking, analog watchdog and internal channels |
+| `just prove-bdma` | [BDMA](docs/extra-peripherals.md#bdma-and-dmamux2) SRAM4 bounds, circular reload, width packing and `TEIF` halting |
+| `just prove-dcmi` | [DCMI](docs/extra-peripherals.md#dcmi) capture lock, cropping, byte-order packing and overrun isolation |
+| `just prove-rtc-calendar` | [RTC calendar](docs/extra-peripherals.md#rtc-and-tamper) `WPR` unlock/relock, BCD fields and tamper backup wipe |
+| `just prove-soc-bus` | [SoC bus](docs/soc.md) clock-gating atomicity and AHB4/APB1L peripheral reset isolation |
 
 ### Driver, compiler and hardware probes
 
@@ -180,6 +187,7 @@ remaining USART, SPI and I2C findings have not yet been tested on a board.
 | Read | For |
 | --- | --- |
 | [Device library](crates/plimsoll/README.md) | Register maps, GPIO/GPIOD startup, TIM2, USART DE and FDCAN recovery |
+| [Specification claim matrix](docs/spec-claims.toml) | Machine-checked inventory of RM0468/DS13313/PM0253 claims, Kani proofs and silicon evidence |
 | [Verification plan](docs/verification.md) | How to add a device, compare drivers and bound what a passing check proves |
 | [Silicon findings](docs/silicon-findings.md) | STM32H723VG Rev Z hardware behaviors, silicon-confirmed Embassy bugs and Keel fixes |
 | [SoC bus](docs/soc.md) | Unified `Stm32h723` memory map, pads, DMA, CAN banks, MPU and D-cache contracts |

@@ -40,8 +40,9 @@ pub use rcc::{Rcc, ResetCause};
 pub use rtc_backup::RtcBackup;
 pub use soc::{
     CacheHazard, CacheMemory, CachePolicy, CacheStats, CanBus, CanId, Crs, DataCache, Dbgmcu,
-    DmaController, DmaMemory, FdcanBank, FlashCtrl, GpioBanks, Mpu, MpuAccess, NoTarget, OctoSpim,
-    PinLevel, Region, Rng, Scb, SerialBank, Stm32h723, SystemBlock, WireFrame, policy_for,
+    DmaController, DmaMemory, FdcanBank, FdcanCluster, FlashCtrl, GpioBanks, Mpu, MpuAccess,
+    NoTarget, OctoSpim, PinLevel, Region, Rng, Scb, SerialBank, Stm32h723, SystemBlock, WireFrame,
+    policy_for,
 };
 pub use spi::Spi;
 pub use systick::SysTick;

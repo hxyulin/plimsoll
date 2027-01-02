@@ -300,24 +300,27 @@ impl Set {
     }
 }
 
-/// Deterministic 256-set, four-way cache with 32-byte lines and per-set LRU replacement.
+/// Deterministic four-way cache with 32-byte lines and per-set LRU replacement.
 #[derive(Clone, Debug)]
-pub struct DataCache {
-    sets: [Set; SETS],
+pub struct CacheBank<const N: usize> {
+    sets: [Set; N],
     stats: CacheStats,
 }
 
-impl Default for DataCache {
+/// Deterministic 256-set, four-way L1 data cache (32 KiB) matching STM32H723 silicon.
+pub type DataCache = CacheBank<SETS>;
+
+impl<const N: usize> Default for CacheBank<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DataCache {
+impl<const N: usize> CacheBank<N> {
     /// Construct a cache with all lines invalid and empty counters.
     pub fn new() -> Self {
         Self {
-            sets: [Set::RESET; SETS],
+            sets: [Set::RESET; N],
             stats: CacheStats::default(),
         }
     }
@@ -371,7 +374,7 @@ impl DataCache {
         mut dst: &mut [u8],
         mpu: &Mpu,
         dcache_enabled: bool,
-        mem: &mut impl DmaMemory,
+        mem: &mut impl CacheMemory,
     ) -> bool {
         if !fits_address_space(addr, dst.len()) {
             return false;
@@ -385,7 +388,7 @@ impl DataCache {
                     return false;
                 }
             } else {
-                let set = set_index(addr);
+                let set = set_index(addr) % N;
                 let Some(way) = self
                     .lookup(set, addr)
                     .or_else(|| self.sets[set].fill(addr, mem, &mut self.stats))
@@ -410,7 +413,7 @@ impl DataCache {
         mut src: &[u8],
         mpu: &Mpu,
         dcache_enabled: bool,
-        mem: &mut impl DmaMemory,
+        mem: &mut impl CacheMemory,
     ) -> bool {
         if !fits_address_space(addr, src.len()) {
             return false;
@@ -429,7 +432,7 @@ impl DataCache {
                     return false;
                 }
             } else {
-                let set = set_index(addr);
+                let set = set_index(addr) % N;
                 let mut way = self.lookup(set, addr);
                 if policy == CachePolicy::WriteBackWriteAlloc && way.is_none() {
                     way = self.sets[set].fill(addr, mem, &mut self.stats);
@@ -486,31 +489,31 @@ impl DataCache {
 
     /// Invalidate the line containing `addr`, discarding dirty data (DCIMVAC).
     pub fn invalidate_by_addr(&mut self, addr: u32) {
-        self.sets[set_index(addr)].invalidate_matching(addr, &mut self.stats);
+        self.sets[set_index(addr) % N].invalidate_matching(addr, &mut self.stats);
     }
 
     /// Invalidate the line selected by the encoded DCISW operand, discarding dirty data.
     pub fn invalidate_by_set_way(&mut self, operand: u32) {
         let (set, way) = set_way(operand);
-        self.sets[set].invalidate(way, &mut self.stats);
+        self.sets[set % N].invalidate(way, &mut self.stats);
     }
 
     /// Clean the line containing `addr` (DCCMVAC). Returns false on a failed writeback.
     pub fn clean_by_addr(&mut self, addr: u32, mem: &mut impl CacheMemory) -> bool {
-        self.sets[set_index(addr)].clean_matching(addr, false, mem, &mut self.stats)
+        self.sets[set_index(addr) % N].clean_matching(addr, false, mem, &mut self.stats)
     }
 
     /// Clean the line selected by the encoded DCCSW operand. Returns false on a failed writeback.
     pub fn clean_by_set_way(&mut self, operand: u32, mem: &mut impl CacheMemory) -> bool {
         let (set, way) = set_way(operand);
-        self.sets[set].clean(set, way, false, mem, &mut self.stats)
+        self.sets[set % N].clean(set, way, false, mem, &mut self.stats)
     }
 
     /// Clean and invalidate the line containing `addr` (DCCIMVAC).
     ///
     /// Returns false on a failed writeback and retains the dirty line for retry.
     pub fn clean_invalidate_by_addr(&mut self, addr: u32, mem: &mut impl CacheMemory) -> bool {
-        self.sets[set_index(addr)].clean_matching(addr, true, mem, &mut self.stats)
+        self.sets[set_index(addr) % N].clean_matching(addr, true, mem, &mut self.stats)
     }
 
     /// Clean and invalidate the line selected by the encoded DCCISW operand.
@@ -522,7 +525,7 @@ impl DataCache {
         mem: &mut impl CacheMemory,
     ) -> bool {
         let (set, way) = set_way(operand);
-        self.sets[set].clean(set, way, true, mem, &mut self.stats)
+        self.sets[set % N].clean(set, way, true, mem, &mut self.stats)
     }
 
     fn lookup(&mut self, set: usize, addr: u32) -> Option<usize> {

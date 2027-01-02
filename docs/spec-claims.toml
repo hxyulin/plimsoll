@@ -1,0 +1,760 @@
+# Plimsoll STM32H723 Specification Claim Matrix
+#
+# Machine-checked by `sh probes/spec-audit/run.sh`.
+#
+# Status tiers:
+#   silicon-verified : Observed bit-for-bit on physical STM32H723VG Rev Z silicon
+#                      (probes/hw-diff, probes/hw-conformance, or live host capture),
+#                      often backed by Kani proofs and SVD audits as well.
+#   proved           : Formally verified over symbolic domains by Kani
+#                      (proofs/<file>.rs::<harness>) plus host tests, without direct
+#                      silicon capture for the specific dynamic behavior.
+#   svd-audited      : Register bases, offsets, reset values, IRQ vectors, RCC masks or
+#                      DMAMUX routes verified against ST's STM32H723.svd and stm32-metapac.
+#   sim-only         : Modeled and verified by host unit/integration tests or guest
+#                      replays without a Kani proof or silicon differential capture yet.
+#   assumption       : Explicit model boundary, excluded mode, excluded silicon erratum,
+#                      or deterministic simulation choice documented as outside scope.
+
+# ==============================================================================
+# 1. Unified SoC Bus, Clock Gating, Resets & Memory Map
+# ==============================================================================
+
+[[claim]]
+id = "soc-clock-gating-atomicity"
+spec = "RM0468 Rev 3 Table 7, §§8.5–7"
+module = "crates/plimsoll/src/stm32h723/soc/mod.rs"
+status = "proved"
+summary = "Unclocked peripheral reads and writes across AHB1/3/4 and APB1/2 fail with RegisterError::State without mutating peripheral registers."
+evidence = [
+    "proofs/soc_bus.rs::unclocked_peripheral_writes_reject_atomically_across_soc_buses",
+    "crates/plimsoll/tests/soc_bus.rs",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "soc-rcc-peripheral-reset-isolation"
+spec = "RM0468 Rev 3 §§8.7.27–35"
+module = "crates/plimsoll/src/stm32h723/soc/mod.rs"
+status = "proved"
+summary = "Asserting an RCC peripheral reset bit blocks and restores only the selected peripheral on AHB4 or APB1L without disturbing sibling peripherals."
+evidence = [
+    "proofs/soc_bus.rs::ahb4_peripheral_reset_restores_target_without_disturbing_siblings",
+    "proofs/soc_bus.rs::apb1l_peripheral_reset_restores_target_without_disturbing_siblings",
+    "crates/plimsoll/tests/soc_bus.rs",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "soc-svd-register-map-and-irqs"
+spec = "RM0468 Rev 3 Tables 7, 118, 121, 140; DS13313 Rev 5 Table 1"
+module = "crates/plimsoll/src/stm32h723/soc/mod.rs"
+status = "svd-audited"
+summary = "All 52 peripheral bases, 728+ register offsets, 576 RCC reset/enable bits, NVIC vectors and DMAMUX1/2 routes match STM32H723 SVD and metapac."
+evidence = [
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "soc-reset-value-sweep"
+spec = "RM0468 Rev 3 Table 7; PM0253 Rev 6 Table 14"
+module = "crates/plimsoll/src/stm32h723/soc/mod.rs"
+status = "silicon-verified"
+summary = "Reset readbacks across RCC, PWR, SYSCFG, GPIOD, CRC, TIM1/2/3/5/12, SPI1–3, I2C1, USART2/3/UART5, DMA1/2, FDCAN1–3, ADC1, RNG, USB, MPU and SCB agree with STM32H723VG Rev Z."
+evidence = [
+    "probes/hw-diff::reset:0x0001",
+    "probes/hw-diff::reset:0x0006",
+    "probes/hw-diff::reset:0x0021",
+    "probes/hw-diff::reset:0x002a",
+    "probes/hw-diff::reset:0x002d",
+    "probes/svd-audit",
+]
+
+# ==============================================================================
+# 2. RCC, PWR, Flash Wait States, SYSCFG, RNG, CRS, DBGMCU, OCTOSPIM
+# ==============================================================================
+
+[[claim]]
+id = "rcc-pll-divm-lock"
+spec = "RM0468 Rev 3 §8.7.9"
+module = "crates/plimsoll/src/stm32h723/rcc.rs"
+status = "silicon-verified"
+summary = "Running a PLL locks PLLSRC and its own DIVM field while permitting updates to other inactive DIVM fields."
+evidence = [
+    "proofs/rcc.rs::running_pll_locks_source_and_own_divm_while_allowing_other_divms",
+    "probes/hw-conformance",
+    "crates/plimsoll/tests/rcc.rs",
+]
+
+[[claim]]
+id = "rcc-flash-latency-table16"
+spec = "RM0468 Rev 3 §4.3.8, Table 16"
+module = "crates/plimsoll/src/stm32h723/rcc.rs"
+status = "silicon-verified"
+summary = "FLASH_ACR LATENCY and WRHIGHFREQ checks match RM0468 Table 16 across VOS0–VOS3 and HCLK frequencies."
+evidence = [
+    "proofs/rcc.rs::flash_acr_check_matches_rm0468_table_16_across_vos_and_hclk",
+    "probes/hw-conformance",
+    "crates/plimsoll/tests/rcc.rs",
+]
+
+[[claim]]
+id = "rcc-manual-ready-clock-switch"
+spec = "RM0468 Rev 3 §§8.7.2, 8.7.6"
+module = "crates/plimsoll/src/stm32h723/rcc.rs"
+status = "proved"
+summary = "Manual oscillator/PLL readiness gating blocks SYSCLK switching until the selected source reports ready."
+evidence = [
+    "proofs/rcc.rs::manual_ready_blocks_system_clock_switch_until_complete_ready",
+    "crates/plimsoll/tests/rcc.rs",
+]
+
+[[claim]]
+id = "system-syscfg-cccsr-rng-htcr"
+spec = "RM0468 Rev 3 §§12.4, 39.7; DS13313 Rev 5 §3.2"
+module = "crates/plimsoll/src/stm32h723/soc/system.rs"
+status = "silicon-verified"
+summary = "SYSCFG.CCCSR readiness requires CSI running, SYSCFG.UR18 matches reset, and RNG.HTCR requires the magic unlock key before accepting health-test configuration."
+evidence = [
+    "probes/hw-diff::deep:0x5010",
+    "probes/hw-diff::deep:0x5011",
+    "probes/hw-diff::deep:0x5012",
+    "probes/hw-diff::deep:0x5060",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "system-crs-dbgmcu-octospim"
+spec = "RM0468 Rev 3 §§9.8, 26.5, 65.5.7"
+module = "crates/plimsoll/src/stm32h723/soc/system.rs"
+status = "sim-only"
+summary = "CRS trimming registers, OCTOSPIM pin-manager muxing and DBGMCU APB4FZ1 IWDG debug freeze are modeled in host tests without a dedicated Kani proof or silicon capture."
+evidence = [
+    "crates/plimsoll/tests/soc_peripherals.rs",
+    "crates/plimsoll/tests/soc_bus.rs",
+    "probes/svd-audit",
+]
+
+# ==============================================================================
+# 3. Cortex-M7 Core: NVIC, SysTick, MPU, SCB & L1 D-Cache
+# ==============================================================================
+
+[[claim]]
+id = "nvic-priority-preemption-and-level-repend"
+spec = "PM0253 Rev 6 §§4.2.1–9"
+module = "crates/plimsoll/src/stm32h723/nvic.rs"
+status = "silicon-verified"
+summary = "Only a strictly higher preemption group can preempt an active handler, and a held peripheral level repends on exception return."
+evidence = [
+    "proofs/nvic.rs::only_a_higher_group_can_interrupt_dma_and_a_held_level_repends_on_return",
+    "probes/hw-diff::nvic:0x3030",
+    "probes/hw-diff::nvic:0x3040",
+    "probes/interrupts",
+]
+
+[[claim]]
+id = "nvic-basepri-faultmask-primask-prigroup"
+spec = "PM0253 Rev 6 §§2.1.3, 4.2, 4.3.5"
+module = "crates/plimsoll/src/stm32h723/nvic.rs"
+status = "silicon-verified"
+summary = "PRIMASK, FAULTMASK, BASEPRI (4 implemented priority bits [7:4]), PRIGROUP active-stack LIFO nesting, atomic tail-chaining and ICSR status fields obey PM0253."
+evidence = [
+    "proofs/nvic_basepri.rs::masks_and_active_groups_constrain_selection_and_execution_priority",
+    "proofs/nvic_basepri.rs::nested_preemption_and_lifo_complete_preserve_active_stack_across_prigroup",
+    "proofs/nvic_basepri.rs::tail_chain_is_atomic_and_respects_outer_priority_and_return_masks",
+    "proofs/nvic_basepri.rs::outermost_tail_chain_resamples_held_level_under_return_masks",
+    "proofs/nvic_basepri.rs::icsr_vectactive_vectpending_and_rettobase_agree_with_active_and_pending_state",
+    "probes/hw-diff::nvic:0x3001",
+    "probes/hw-diff::nvic:0x3020",
+    "probes/hw-diff::nvic:0x3024",
+    "probes/hw-diff::nvic:0x3028",
+]
+
+[[claim]]
+id = "systick-24bit-reload-and-tickint"
+spec = "PM0253 Rev 6 §4.4; RM0468 Rev 3 §19.1.1"
+module = "crates/plimsoll/src/stm32h723/systick.rs"
+status = "proved"
+summary = "24-bit SysTick counts down or reloads on selected edges, requests an exception only on 1-to-0 transitions, and clears COUNTFLAG on VAL write."
+evidence = [
+    "proofs/systick.rs::a_selected_edge_counts_down_or_reloads_and_only_one_to_zero_can_request_an_irq",
+    "proofs/systick.rs::a_complete_period_reports_a_wrap_only_for_a_nonzero_reload_and_val_clears_it",
+    "crates/plimsoll/tests/systick.rs",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "interrupts-standalone-replay-harness"
+spec = "PM0253 Rev 6 §§4.2–4; RM0468 Rev 3 §§15.4, 53.5"
+module = "crates/plimsoll/src/stm32h723/interrupts.rs"
+status = "proved"
+summary = "Combined NVIC, SysTick, USART3 and DMA1 interrupt delivery preserves concurrent TX samples across RX/IDLE events and handles nested DMA recovery."
+evidence = [
+    "proofs/usart_rx.rs::receiving_and_clearing_idle_preserves_every_tx_sample_and_completion",
+    "crates/plimsoll/tests/interrupts.rs",
+    "probes/interrupts",
+]
+
+[[claim]]
+id = "mpu-priority-subregion-and-dma-coherency"
+spec = "PM0253 Rev 6 §§4.5–6, Tables 91–93; DS13313 Rev 5 §3.2"
+module = "crates/plimsoll/src/stm32h723/soc/system.rs"
+status = "silicon-verified"
+summary = "16-region MPU resolves highest-numbered matching region honoring SRD subregion disables and detects TCM, unclocked D2 and cacheable DMA coherency hazards."
+evidence = [
+    "proofs/mpu_cache.rs::higher_priority_region_wins_unless_subregion_disabled",
+    "proofs/mpu_cache.rs::dma_coherency_always_flags_tcm_and_unclocked_d2_and_cacheable_regions",
+    "probes/hw-diff::dcache-adv:0x7009",
+    "probes/hw-diff::dcache-adv:0x700a",
+    "probes/hw-conformance",
+]
+
+[[claim]]
+id = "dcache-set-way-eviction-and-maintenance"
+spec = "PM0253 Rev 6 §§4.7–8, Tables 15, 81"
+module = "crates/plimsoll/src/stm32h723/soc/dcache.rs"
+status = "silicon-verified"
+summary = "32 KiB 4-way Cortex-M7 L1 D-cache decodes set/way operands, composes MPU policies, preserves unaligned straddling accesses, evicts dirty lines cleanly, and honors DCIMVAC/DCCMVAC/DCCIMVAC/DCISW/DCCSW/DCCISW."
+evidence = [
+    "proofs/dcache.rs::set_and_way_match_the_register_fields_for_every_operand",
+    "proofs/dcache.rs::a_dirty_victim_is_written_in_full_before_a_conflicting_refill",
+    "proofs/dcache.rs::address_maintenance_preserves_other_ways_in_the_selected_set",
+    "proofs/dcache.rs::mpu_policy_composition_agrees_with_pm0253_for_every_address_and_attribute",
+    "proofs/dcache.rs::cache_policies_enforce_bypass_write_through_and_write_back_allocation_rules",
+    "proofs/dcache.rs::unaligned_16_and_32_bit_accesses_straddling_line_boundary_stay_coherent",
+    "proofs/dcache.rs::full_cache_maintenance_ops_preserve_clean_dirty_and_way_isolation_invariants",
+    "probes/hw-diff::dcache:0x1002",
+    "probes/hw-diff::dcache:0x1003",
+    "probes/hw-diff::dcache:0x1006",
+    "probes/hw-diff::dcache-adv:0x7002",
+    "probes/hw-diff::dcache-adv:0x7005",
+    "probes/hw-diff::dcache-adv:0x7007",
+]
+
+# ==============================================================================
+# 4. GPIO & EXTI
+# ==============================================================================
+
+[[claim]]
+id = "gpio-bsrr-atomic-set-reset-priority"
+spec = "RM0468 Rev 3 §11.4.7"
+module = "crates/plimsoll/src/stm32h723/gpio.rs"
+status = "proved"
+summary = "Every 32-bit BSRR write applies set-over-reset priority independently on every pin without disturbing unrelated bits."
+evidence = [
+    "proofs/gpio.rs::every_set_reset_word_obeys_the_rule_on_every_pin",
+    "crates/plimsoll/tests/gpio.rs",
+    "probes/st-gpio",
+    "probes/embassy-gpio",
+]
+
+[[claim]]
+id = "gpiod-clock-delay-preload-and-reset"
+spec = "RM0468 Rev 3 §§8.5.10, 11.3–4"
+module = "crates/plimsoll/src/stm32h723/gpiod.rs"
+status = "proved"
+summary = "Only a clocked ODR preload drives a GPIOD output pad, and RCC AHB4 reset releases all pins cleanly."
+evidence = [
+    "proofs/gpiod.rs::only_a_clocked_preload_drives_an_output_and_reset_releases_it",
+    "crates/plimsoll/tests/gpiod.rs",
+    "probes/st-gpio-startup",
+]
+
+[[claim]]
+id = "gpio-banks-pads-debug-reset-and-contention"
+spec = "RM0468 Rev 3 §§11.3–4, 20.5, Table 90"
+module = "crates/plimsoll/src/stm32h723/soc/gpio_banks.rs"
+status = "silicon-verified"
+summary = "GPIOA–H preserve debug-pin reset defaults, resolve open-drain/weak-pull/strong-drive pad contention, and reset per port on AHB4RSTR."
+evidence = [
+    "proofs/soc_bus.rs::ahb4_peripheral_reset_restores_target_without_disturbing_siblings",
+    "probes/hw-diff::reset:0x0006",
+    "probes/hw-diff::reset:0x0007",
+    "probes/hw-conformance",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "exti-masked-edges-swier-and-irq-routing"
+spec = "RM0468 Rev 3 §§12.4.2, 20.5–6, Table 144"
+module = "crates/plimsoll/src/stm32h723/exti.rs"
+status = "silicon-verified"
+summary = "EXTI masked edges never latch pending bits, unmasked rising/falling/SWIER edges route to exact Table 144 IRQs, and invalid accesses are atomic."
+evidence = [
+    "proofs/exti.rs::masked_edges_never_latch_pending_bits_and_unmasked_edges_route_to_exact_irq",
+    "proofs/exti.rs::invalid_port_pin_or_offset_never_mutates_exti_state",
+    "probes/hw-diff::deep:0x5020",
+    "probes/hw-diff::deep:0x5021",
+    "probes/hw-conformance",
+    "probes/embassy-peripherals",
+]
+
+# ==============================================================================
+# 5. DMA1, DMA2, DMAMUX1, BDMA & DMAMUX2
+# ==============================================================================
+
+[[claim]]
+id = "dma1-usart3-stream-order-and-isolation"
+spec = "RM0468 Rev 3 §§15.3–5, Table 118; ES0491 Rev 9 §2.5.1"
+module = "crates/plimsoll/src/stm32h723/dma.rs"
+status = "proved"
+summary = "DMA1 USART3 streams preserve byte order, enforce TRBUFF, gate IRQs on enabled uncleared flags, and isolate concurrent streams on grants and flag clears."
+evidence = [
+    "proofs/dma.rs::two_requests_preserve_order_and_only_enabled_uncleared_events_raise_the_irq",
+    "proofs/dma.rs::a_grant_and_flag_clear_leave_the_other_stream_and_buffer_intact",
+    "crates/plimsoll/tests/dma.rs",
+    "probes/embassy-usart",
+]
+
+[[claim]]
+id = "dma12-dbm-fifo-m2m-and-fault-isolation"
+spec = "RM0468 Rev 3 §§15.3–5, Tables 98, 118, 140; DS13313 Rev 5 §3.3"
+module = "crates/plimsoll/src/stm32h723/soc/dma_dual.rs"
+status = "silicon-verified"
+summary = "DMA1/DMA2 double-buffer target alternation, 16-byte FIFO packing/unpacking, 8/16/32-bit M2M transfers, circular reload, 1-beat HTIF, and TEIF/FEIF fault isolation match STM32H723VG Rev Z."
+evidence = [
+    "proofs/dma_general.rs::starting_on_m0_alternates_and_protects_the_current_target",
+    "proofs/dma_general.rs::starting_on_m1_alternates_and_protects_the_current_target",
+    "proofs/dma_general.rs::packing_conserves_every_byte_in_order_including_a_short_final_word",
+    "proofs/dma_general.rs::m2m_conserves_bytes_and_arbitrates_priority_and_stream_ties",
+    "proofs/dma_general.rs::pinc_and_fifo_unpacking_realign_16_and_32_bit_beats_in_order",
+    "proofs/dma_general.rs::teif_and_feif_faults_isolate_streams_without_corrupting_bystanders",
+    "probes/hw-diff::dma:0x2001",
+    "probes/hw-diff::dma:0x200e",
+    "probes/hw-diff::dma:0x2011",
+    "probes/hw-diff::dma-adv:0x6002",
+    "probes/hw-diff::dma-adv:0x6005",
+    "probes/hw-diff::dma-adv:0x6013",
+]
+
+[[claim]]
+id = "bdma-dmamux2-sram4-routing-and-teif-isolation"
+spec = "RM0468 Rev 3 Tables 6, 114, 115, 121, §§16.4.5–7, 16.6, 17.6.2; DS13313 Rev 5 §3.3.2"
+module = "crates/plimsoll/src/stm32h723/extra/bdma.rs"
+status = "silicon-verified"
+summary = "D3-domain BDMA + DMAMUX2 routes all 7 Table 121 requests, conserves 8/16/32-bit transfers in SRAM4, reloads CNDTR in circular mode, and isolates TEIF bus faults per channel."
+evidence = [
+    "proofs/bdma.rs::dmamux2_routing_conserves_byte_halfword_and_word_transfers",
+    "proofs/bdma.rs::circular_mode_reloads_cndtr_and_wraps_memory_slots",
+    "proofs/bdma.rs::teif_bus_fault_disables_faulting_channel_without_disturbing_sibling",
+    "probes/hw-diff::extra:0x9001",
+    "probes/hw-diff::extra:0x9002",
+    "probes/hw-diff::extra:0x9007",
+    "probes/svd-audit",
+]
+
+# ==============================================================================
+# 6. Serial Buses: USART/UART, SPI, I2C, OCTOSPI
+# ==============================================================================
+
+[[claim]]
+id = "usart-rs485-de-window-and-tx-bits"
+spec = "RM0468 Rev 3 §§53.5.4–7, 53.5.19–20"
+module = "crates/plimsoll/src/stm32h723/usart.rs"
+status = "silicon-verified"
+summary = "USART RS-485 DE assertion/deassertion windows (DEAT/DEDT) and 8N1 TX bit samples match RM0468 for contiguous frames."
+evidence = [
+    "proofs/usart.rs::every_sample_matches_the_frame_bits_and_driver_enable_window",
+    "probes/hw-diff::deep:0x5040",
+    "probes/hw-diff::deep:0x5041",
+    "crates/plimsoll/tests/usart.rs",
+]
+
+[[claim]]
+id = "usart3-fifo-overrun-idle-and-dma-cancel"
+spec = "RM0468 Rev 3 §§53.5.4–7, 53.8; ES0491 Rev 9 §2.19.3"
+module = "crates/plimsoll/src/stm32h723/usart3.rs"
+status = "proved"
+summary = "USART3 16-entry RX FIFO + RDR drops only the 18th byte on ORE, cancelled DMA streams never steal subsequent bytes, and IDLE clearing preserves TX samples."
+evidence = [
+    "proofs/usart_rx.rs::overrun_drops_only_the_eighteenth_and_a_freed_slot_goes_to_the_tail",
+    "proofs/usart_rx.rs::a_cancelled_stream_cannot_steal_the_next_character_or_modify_its_buffer",
+    "proofs/usart_rx.rs::receiving_and_clearing_idle_preserves_every_tx_sample_and_completion",
+    "crates/plimsoll/tests/usart_rx.rs",
+    "probes/embassy-usart",
+]
+
+[[claim]]
+id = "serial-bank-eight-uarts-af-and-dmamux"
+spec = "RM0468 Rev 3 Tables 7, 118, 140, 418; DS13313 Rev 5 Table 8"
+module = "crates/plimsoll/src/stm32h723/soc/serial_bank.rs"
+status = "silicon-verified"
+summary = "All eight SoC UART/USART instances decode their RCC gates, IRQs, DMAMUX1 RX/TX pairs, AF pin routing and FIFO/DE registers."
+evidence = [
+    "proofs/soc_bus.rs::unclocked_peripheral_writes_reject_atomically_across_soc_buses",
+    "probes/hw-diff::reset:0x0016",
+    "probes/hw-diff::reset:0x0017",
+    "probes/hw-diff::reset:0x0018",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "spi-modf-ssoe-and-simplex-tx"
+spec = "RM0468 Rev 3 §§55.4.12, 55.11–12; ES0491 Rev 9 §2.21.3"
+module = "crates/plimsoll/src/stm32h723/spi.rs"
+status = "silicon-verified"
+summary = "SPI multi-master MODF tears down MASTER/SPE/FIFOs even while SPE=0 (suppressed when SSOE=1), and simplex TX-only transfers avoid RX FIFO fill and OVR."
+evidence = [
+    "proofs/spi.rs::modf_disables_master_and_clears_spe_for_both_ssm_and_hardware_nss",
+    "proofs/spi.rs::simplex_tx_only_transfers_symbolic_byte_without_rx_fifo_or_ovr",
+    "probes/hw-diff::deep:0x5030",
+    "probes/hw-diff::deep:0x5031",
+    "probes/hw-diff::deep:0x5032",
+    "probes/hw-conformance",
+    "probes/embassy-peripherals",
+]
+
+[[claim]]
+id = "i2c-v2-busy-arlo-berr-stretch-and-irq-split"
+spec = "RM0468 Rev 3 §§52.4, 52.6–7, Table 140"
+module = "crates/plimsoll/src/stm32h723/i2c.rs"
+status = "silicon-verified"
+summary = "I2C v2 models BUSY/ARLO/BERR fault injection, SCL clock stretching, atomic CR2 rejection, and separate I2C1_EV (IRQ 31) vs I2C1_ER (IRQ 32) routing."
+evidence = [
+    "proofs/i2c.rs::bus_busy_and_fault_injections_enforce_arlo_berr_and_clock_stretch",
+    "proofs/i2c.rs::rejected_cr2_commands_preserve_controller_and_target_state",
+    "probes/hw-diff::reset:0x0014",
+    "probes/hw-diff::reset:0x0015",
+    "probes/hw-conformance",
+    "probes/svd-audit",
+    "probes/embassy-peripherals",
+]
+
+[[claim]]
+id = "octospi-indirect-conservation-and-busy-guard"
+spec = "RM0468 Rev 3 §§25.4.8, 25.7.1–10, 25.7.14–17"
+module = "crates/plimsoll/src/stm32h723/octospi.rs"
+status = "proved"
+summary = "OCTOSPI indirect writes and reads conserve bytes in wire order across 1/4-line SDR modes, hold BUSY until the RX FIFO drains, and reject config writes while BUSY=1 atomically."
+evidence = [
+    "proofs/octospi.rs::indirect_write_conserves_bytes_in_order_and_sets_tcf_on_last_byte",
+    "proofs/octospi.rs::indirect_read_conserves_bytes_and_holds_busy_until_fifo_drains",
+    "proofs/octospi.rs::config_writes_while_busy_and_unmodeled_fmodes_reject_atomically",
+    "crates/plimsoll/tests/octospi.rs",
+    "probes/svd-audit",
+]
+
+# ==============================================================================
+# 7. FDCAN (ISO 11898-1) & USB OTG_HS (USB 2.0)
+# ==============================================================================
+
+[[claim]]
+id = "fdcan-bus-off-recovery-129x11"
+spec = "RM0468 Rev 3 §61.4.2; ISO 11898-1 §12.1.4.2"
+module = "crates/plimsoll/src/stm32h723/fdcan.rs"
+status = "silicon-verified"
+summary = "Bus-Off recovery requires 129 sequences of 11 recessive bits after clearing INIT, and any dominant gap restarts the sequence count accurately."
+evidence = [
+    "proofs/fdcan.rs::every_partial_idle_sequence_recovers_at_the_required_boundary",
+    "probes/hw-diff::can-wire:0xa040",
+    "probes/hw-diff::can-wire:0xa043",
+    "crates/plimsoll/tests/fdcan.rs",
+]
+
+[[claim]]
+id = "fdcan1-init-cce-and-message-ram-layout"
+spec = "RM0468 Rev 3 §§61.4.1–3, 61.5.3–7, 61.7"
+module = "crates/plimsoll/src/stm32h723/fdcan_messages.rs"
+status = "silicon-verified"
+summary = "Entering INIT preserves pending TX FIFO prefixes while CCE discards them without corrupting message RAM layout; DBTP requires CCE."
+evidence = [
+    "proofs/fdcan.rs::init_preserves_a_fifo_prefix_and_cce_discards_it_without_changing_layout",
+    "probes/hw-conformance",
+    "crates/plimsoll/tests/fdcan_messages.rs",
+    "probes/embassy-can",
+]
+
+[[claim]]
+id = "fdcan-bank-iso11898-arbitration-filters-and-errors"
+spec = "ISO 11898-1 §§10.4.2, 12.1.4; RM0468 Rev 3 §§61.4.18–21, 61.5.21; ES0491 Rev 9 §2.22"
+module = "crates/plimsoll/src/stm32h723/soc/fdcan_bank.rs"
+status = "silicon-verified"
+summary = "FDCAN1–3 shared 10 KiB RAM implements ISO 11898-1 11/29-bit strict total arbitration order across multi-node buses, XIDAM/GFC filtering, Error-Passive missing-ACK TEC=128 ceiling, and Bus-Off at TEC>255."
+evidence = [
+    "proofs/can_extended.rs::identifier_order_agrees_with_the_wire_and_is_strict_and_total",
+    "proofs/can_extended.rs::missing_ack_preserves_the_passive_ceiling_and_retries_from_any_tec_up_to_128",
+    "proofs/can_extended.rs::extended_id_filters_and_gfc_anfe_route_every_filter_type_and_mask",
+    "proofs/can_extended.rs::tx_bit_error_enters_bus_off_at_tec_256_and_sets_init",
+    "proofs/can_extended.rs::fdcan_bank_bus_off_recovery_enforces_128x11_plus_integration_boundary",
+    "proofs/can_extended.rs::can_bus_two_node_arbitration_selects_lowest_id_and_preserves_loser",
+    "proofs/can_extended.rs::can_bus_three_node_arbitration_selects_globally_lowest_id_and_preserves_losers",
+    "probes/hw-diff::fdcan:0x4012",
+    "probes/hw-diff::fdcan:0x4022",
+    "probes/hw-diff::fdcan:0x4031",
+    "probes/hw-diff::fdcan-tim:0x8010",
+    "probes/hw-diff::fdcan-tim:0x8014",
+    "probes/hw-diff::fdcan-tim:0x8016",
+    "probes/hw-diff::can-wire:0xa024",
+    "probes/hw-diff::can-wire:0xa032",
+    "probes/hw-diff::can-wire:0xa041",
+]
+
+[[claim]]
+id = "usb-otg-hs-txfflsh-goutnak-and-data-toggle"
+spec = "RM0468 Rev 3 §§62.14.5, 62.15.6; USB 2.0 §§8.6, 5.8.3"
+module = "crates/plimsoll/src/stm32h723/usb.rs"
+status = "silicon-verified"
+summary = "USB OTG_HS rejects TXFFLSH atomically while a bound IN endpoint has EPENA=1, enforces SGONAK/GOUTNAKEFF OUT teardown, conserves multi-packet IN/OUT bounds, and enforces SD0PID/SD1PID DATA0/DATA1 toggles."
+evidence = [
+    "proofs/usb_flush.rs::tx_fifo_flush_rejects_atomically_while_bound_in_endpoint_is_enabled",
+    "proofs/usb_flush.rs::multi_packet_in_and_out_size_bounds_and_short_termination",
+    "proofs/usb_flush.rs::each_in_packet_conserves_bytes_and_only_the_last_ack_sets_xfrc",
+    "proofs/usb_flush.rs::global_out_nak_gates_non_setup_out_tears_down_ep_and_rejects_invalid_writes",
+    "proofs/usb_flush.rs::sd0pid_and_sd1pid_control_data_toggle_on_nonzero_endpoints_and_reject_both",
+    "probes/hw-diff::deep:0x5070",
+    "probes/hw-conformance",
+    "docs/silicon-findings.md",
+    "probes/embassy-peripherals",
+]
+
+# ==============================================================================
+# 8. Timers & Watchdogs
+# ==============================================================================
+
+[[claim]]
+id = "tim2-32bit-upcounter-and-cc1"
+spec = "RM0468 Rev 3 §44.4"
+module = "crates/plimsoll/src/stm32h723/tim2.rs"
+status = "silicon-verified"
+summary = "TIM2 32-bit upcounter updates CNT, UIF and CC1IF accurately across the full 32-bit reload and compare domain and supports 16-bit PSC writes."
+evidence = [
+    "proofs/tim2.rs::one_edge_updates_the_counter_and_flags_for_every_valid_upcounter_state",
+    "probes/hw-diff::deep:0x5001",
+    "probes/hw-diff::deep:0x5002",
+    "probes/hw-diff::deep:0x5004",
+    "crates/plimsoll/tests/tim2.rs",
+]
+
+[[claim]]
+id = "pwm-timers-moe-preload-and-tim5-halfword-writes"
+spec = "RM0468 Rev 3 §§43.4, 44.4, 45.4"
+module = "crates/plimsoll/src/stm32h723/pwm_timer.rs"
+status = "silicon-verified"
+summary = "TIM1 BDTR.MOE gates active outputs, UG transfers preloads across TIM1/3/5/12, single edges update flags accurately, and TIM5 16-bit APB1 writes zero the unwritten halfword."
+evidence = [
+    "proofs/pwm_timer.rs::tim1_bdtr_moe_gates_active_output_and_preload_updates_on_ug",
+    "proofs/pwm_timer.rs::one_clock_edge_updates_counter_overflow_and_compare_across_kinds",
+    "probes/hw-diff::fdcan-tim:0x8020",
+    "probes/hw-diff::fdcan-tim:0x8021",
+    "probes/hw-diff::fdcan-tim:0x8023",
+    "probes/hw-diff::fdcan-tim:0x8024",
+    "probes/hw-conformance",
+]
+
+[[claim]]
+id = "iwdg1-lsi-countdown-and-window-reset"
+spec = "RM0468 Rev 3 §§50.4–5"
+module = "crates/plimsoll/src/stm32h723/iwdg.rs"
+status = "proved"
+summary = "IWDG1 triggers a reset on exact LSI countdown underflow and resets in window mode if and only if reloaded above WINR."
+evidence = [
+    "proofs/iwdg.rs::exact_lsi_countdown_boundary_resets_only_on_underflow",
+    "proofs/iwdg.rs::window_mode_resets_if_and_only_if_reloaded_above_window",
+    "crates/plimsoll/tests/iwdg.rs",
+    "probes/embassy-peripherals",
+]
+
+[[claim]]
+id = "wwdg1-timeout-early-refresh-and-freerun-ewif"
+spec = "RM0468 Rev 3 §§49.4–6"
+module = "crates/plimsoll/src/stm32h723/extra/wwdg.rs"
+status = "silicon-verified"
+summary = "WWDG1 free-runs and latches EWIF at 0x40 even when WDGA=0, and resets strictly on timeout below 0x40 or refresh above W when WDGA=1."
+evidence = [
+    "proofs/wwdg.rs::exact_timeout_and_early_refresh_reset_boundaries",
+    "proofs/wwdg.rs::a_refresh_resets_exactly_above_the_window",
+    "probes/hw-diff::extra:0x9020",
+    "probes/hw-diff::extra:0x9024",
+    "crates/plimsoll/tests/extra_wwdg.rs",
+]
+
+# ==============================================================================
+# 9. Analog, Camera, CRC & RTC
+# ==============================================================================
+
+[[claim]]
+id = "adc1-pcsel-resolution-and-atomic-busy-writes"
+spec = "RM0468 Rev 3 §§28.4.5–16, 28.4.23–25, 28.6"
+module = "crates/plimsoll/src/stm32h723/adc.rs"
+status = "silicon-verified"
+summary = "ADC1 enforces PCSEL preselection across all active ranks, extracts resolution-shifted MSBs, supports ADCALLIN calibration, and rejects invalid/busy writes atomically."
+evidence = [
+    "proofs/adc.rs::pcsel_preselection_is_enforced_for_every_rank_and_resolution_shifts_msbs",
+    "proofs/adc.rs::start_requires_every_used_rank_and_ignores_unused_ranks",
+    "proofs/adc.rs::invalid_or_busy_writes_are_atomic",
+    "probes/hw-diff::deep:0x5050",
+    "probes/hw-diff::deep:0x5051",
+    "probes/embassy-peripherals",
+]
+
+[[claim]]
+id = "adc3-12bit-internal-channels-gating-and-ovr"
+spec = "RM0468 Rev 3 Table 242, §§29.4.6–17, 29.4.22–26, 29.6, 29.7.1; DS13313 Rev 5 Tables 18, 90"
+module = "crates/plimsoll/src/stm32h723/extra/adc3.rs"
+status = "silicon-verified"
+summary = "12-bit ADC3 gates internal channels 16–18 on CCR enables, enforces ADVREGEN before ADCAL/ADEN, handles EOC/OVR/OVRMOD/DMA gating, and rejects PCSEL/invalid accesses atomically."
+evidence = [
+    "proofs/adc3.rs::internal_channel_conversion_enforces_ccr_gating_and_extracts_bits",
+    "proofs/adc3.rs::enable_and_calibration_require_advregen_and_reject_invalid_transitions",
+    "proofs/adc3.rs::overrun_sets_ovr_respects_ovrmod_and_gates_dma_request",
+    "proofs/adc3.rs::invalid_and_busy_accesses_are_atomic",
+    "probes/hw-diff::extra:0x9010",
+    "probes/hw-diff::extra:0x9012",
+    "probes/hw-diff::extra:0x9013",
+    "probes/hw-diff::extra:0x9014",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "dcmi-capture-gating-fifo-packing-and-ovr"
+spec = "RM0468 Rev 3 §§36.3.5–8, 36.3.10–11, 36.4, 36.5.1–11"
+module = "crates/plimsoll/src/stm32h723/extra/dcmi.rs"
+status = "proved"
+summary = "DCMI gates sync/frame capture on ENABLE and CAPTURE, packs 8/10/12/14-bit pixels into 32-bit FIFO words with high-bit masking, and discards/flushes on OVR without asserting FRAME."
+evidence = [
+    "proofs/dcmi.rs::capture_and_enable_gate_sync_frames_and_config_writes",
+    "proofs/dcmi.rs::fifo_packs_8_bit_pixels_into_32_bit_words",
+    "proofs/dcmi.rs::fifo_packs_10_12_and_14_bit_pixels_with_high_bit_masking",
+    "proofs/dcmi.rs::overrun_discards_frame_clears_fifo_and_preserves_mis_invariant",
+    "crates/plimsoll/tests/extra_dcmi.rs",
+    "probes/svd-audit",
+]
+
+[[claim]]
+id = "crc-polynomial-widths-and-bit-reversals"
+spec = "RM0468 Rev 3 §§21.3.3, 21.4.1–5"
+module = "crates/plimsoll/src/stm32h723/extra/crc.rs"
+status = "silicon-verified"
+summary = "Hardware CRC matches a bitwise reference across 32/16/8/7-bit polynomials and REV_IN/REV_OUT modes, preserves IDR across RESET, and matches MPEG-2 and ISO-HDLC check values on silicon."
+evidence = [
+    "proofs/crc.rs::hardware_crc_matches_bitwise_reference_for_all_polynomial_widths_and_reversals",
+    "proofs/crc.rs::a_byte_matches_the_reference_or_rejects_a_wider_reversal_without_mutation",
+    "probes/hw-diff::fdcan-tim:0x8030",
+    "probes/hw-diff::fdcan-tim:0x8031",
+    "probes/hw-diff::fdcan-tim:0x8032",
+    "probes/hw-conformance",
+]
+
+[[claim]]
+id = "rtc-backup-dbp-gating-and-warm-reset"
+spec = "RM0468 Rev 3 §§6.8.1, 8.4.6, 8.7.47, 51.7.20"
+module = "crates/plimsoll/src/stm32h723/rtc_backup.rs"
+status = "silicon-verified"
+summary = "PWR.CR1.DBP and RCC.BDCR.RTCEN gate all 32 RTC backup registers, which survive warm system resets and clear on backup-domain reset."
+evidence = [
+    "proofs/rtc_backup.rs::dbp_gates_all_32_backup_registers_and_warm_reset_retains_them",
+    "proofs/rtc_backup.rs::disabled_rtc_clock_rejects_reads_and_writes_without_losing_the_word",
+    "probes/hw-diff::extra:0x9030",
+    "probes/hw-diff::extra:0x9031",
+    "probes/hw-conformance",
+]
+
+[[claim]]
+id = "rtc-calendar-wpr-bcd-rollover-and-rsf-sync"
+spec = "RM0468 Rev 3 §§51.4.4–9, 51.7.1–5, 51.7.7, 51.7.16"
+module = "crates/plimsoll/src/stm32h723/extra/rtc.rs"
+status = "proved"
+summary = "RTC WPR 0xCA->0x53 unlock sequence gates protected registers while exempting TAFCR and ISR[13:8], BCD time/date rollover handles leap years and century wrap, and RSF/SSR/TR/DR shadow freezing preserves consistent snapshots."
+evidence = [
+    "proofs/rtc_calendar.rs::wpr_key_sequence_gates_protected_registers_and_exempts_tafcr_and_isr_flags",
+    "proofs/rtc_calendar.rs::bcd_time_and_date_rollover_is_exact_for_every_valid_calendar_second",
+    "proofs/rtc_calendar.rs::rsf_sync_and_shadow_freeze_preserve_consistent_midnight_snapshots",
+    "crates/plimsoll/tests/extra_rtc.rs",
+    "probes/svd-audit",
+]
+
+# ==============================================================================
+# 10. Explicit Model Assumptions, Exclusions & Errata Boundaries
+# ==============================================================================
+
+[[claim]]
+id = "assumption-octospi-excludes-autopolling-and-errata"
+spec = "RM0468 Rev 3 §25.4.8; ES0491 Rev 9 §2.8"
+module = "crates/plimsoll/src/stm32h723/octospi.rs"
+status = "assumption"
+summary = "OctoSpi excludes auto-polling (FMODE=10 / SMF), memory-mapped mode (FMODE=11), DTR/DQS/HyperBus, automatic split transfers and ES0491 §2.8 anomalies, rejecting unsupported modes with RegisterError::Configuration."
+evidence = [
+    "proofs/octospi.rs::config_writes_while_busy_and_unmodeled_fmodes_reject_atomically",
+    "docs/serial-buses.md",
+]
+
+[[claim]]
+id = "assumption-adc3-revz-and-sync-calibration"
+spec = "ES0491 Rev 9 §§2.10.7–10; RM0468 Rev 3 §29.4"
+module = "crates/plimsoll/src/stm32h723/extra/adc3.rs"
+status = "assumption"
+summary = "Adc3 assumes silicon revision Z (omitting Rev A errata), models regulator startup and calibration synchronously, and excludes injected conversions and analog sampling error."
+evidence = [
+    "docs/extra-peripherals.md",
+]
+
+[[claim]]
+id = "assumption-bdma-serialized-and-sram4-only"
+spec = "ES0491 Rev 9 §§2.4.1, 2.6; RM0468 Rev 3 Table 6"
+module = "crates/plimsoll/src/stm32h723/extra/bdma.rs"
+status = "assumption"
+summary = "Bdma serializes register accesses and DMA requests (excluding ES0491 §§2.4.1, 2.6 races), restricts memory operands to 16 KiB SRAM4, and omits backup SRAM and double buffering."
+evidence = [
+    "docs/extra-peripherals.md",
+]
+
+[[claim]]
+id = "assumption-dcmi-hw-sync-and-atomic-frame"
+spec = "RM0468 Rev 3 §§36.3.5–11"
+module = "crates/plimsoll/src/stm32h723/extra/dcmi.rs"
+status = "assumption"
+summary = "Dcmi delivers complete rasters without intervening DMA drains and excludes embedded sync (ESCR/ESUR matching), pixel decimation and JPEG modes."
+evidence = [
+    "docs/extra-peripherals.md",
+]
+
+[[claim]]
+id = "assumption-rtc-serialized-clocks-and-es0491"
+spec = "ES0491 Rev 9 §2.17; RM0468 Rev 3 §51.4"
+module = "crates/plimsoll/src/stm32h723/extra/rtc.rs"
+status = "assumption"
+summary = "RtcCalendar serializes bus and RTCCLK inputs (excluding ES0491 §2.17 concurrent races), models INITF/alarm write transitions synchronously, and omits timestamping and subsecond alarms."
+evidence = [
+    "docs/extra-peripherals.md",
+]
+
+[[claim]]
+id = "assumption-soc-dma-cross-controller-arbitration"
+spec = "RM0468 Rev 3 §§15.3, 8.5.10"
+module = "crates/plimsoll/src/stm32h723/soc/mod.rs"
+status = "assumption"
+summary = "Stm32h723 breaks simultaneous DMA1/DMA2 request ties by highest PL then lowest global stream index, assumes RCC clock-enable delays are satisfied, and omits low-power sleep modes."
+evidence = [
+    "docs/soc.md",
+]
+
+[[claim]]
+id = "assumption-i2c-spi-electrical-and-es0491"
+spec = "ES0491 Rev 9 §§2.18, 2.21; RM0468 Rev 3 §§52.4, 55.4"
+module = "crates/plimsoll/src/stm32h723/i2c.rs"
+status = "assumption"
+summary = "I2C and SPI models operate at discrete byte/event boundaries, excluding analog rise/fall timing, I2C slave/SMBus/10-bit modes, SPI CRC/DMA, and ES0491 §§2.18/2.21 electrical errata."
+evidence = [
+    "docs/serial-buses.md",
+]
+
+[[claim]]
+id = "assumption-wwdg-supply-voltage-erratum"
+spec = "ES0491 Rev 9 §2.16.1"
+module = "crates/plimsoll/src/stm32h723/extra/wwdg.rs"
+status = "assumption"
+summary = "Wwdg1 assumes operation outside the low-voltage erratum window in ES0491 Rev 9 §2.16.1."
+evidence = [
+    "docs/extra-peripherals.md",
+]
+
+[[claim]]
+id = "assumption-dcache-deterministic-victim-policy"
+spec = "PM0253 Rev 6 §4.8"
+module = "crates/plimsoll/src/stm32h723/soc/dcache.rs"
+status = "assumption"
+summary = "DataCache uses a deterministic replacement policy instead of Cortex-M7's undisclosed pseudo-random LFSR and hardware stride prefetcher; silicon eviction tests rely on the 5-way pigeonhole bound."
+evidence = [
+    "docs/dcache.md",
+    "docs/silicon-findings.md",
+]

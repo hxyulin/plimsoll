@@ -117,6 +117,30 @@ prove-can-extended:
 prove-nvic-basepri:
     just _prove nvic_basepri
 
+# Prove OCTOSPI busy lock, indirect/memory-mapped transitions and FIFO byte conservation.
+prove-octospi:
+    just _prove octospi
+
+# Prove ADC3 calibration, resolution masking, analog watchdog and internal channels.
+prove-adc3:
+    just _prove adc3
+
+# Prove BDMA SRAM4 address bounds, circular reload, width packing and TEIF halting.
+prove-bdma:
+    just _prove bdma
+
+# Prove DCMI capture lock, cropping, byte-order packing and overrun isolation.
+prove-dcmi:
+    just _prove dcmi
+
+# Prove RTC write-protection unlock/relock, BCD calendar fields and tamper backup wipe.
+prove-rtc-calendar:
+    just _prove rtc_calendar
+
+# Prove unified SoC clock-gating atomicity and AHB4/APB1L peripheral reset isolation.
+prove-soc-bus:
+    just _prove soc_bus
+
 _prove model:
     #!/bin/sh
     set -eu
@@ -163,6 +187,10 @@ embassy-can:
 # Audit Plimsoll bases, offsets, reset values, IRQs and DMAMUX routes against STM32H723 SVD/metapac.
 svd-audit:
     SVD_AUDIT_STRICT=1 sh probes/svd-audit/run.sh
+
+# Audit docs/spec-claims.toml against proof files, peripheral modules and hw-diff observations.
+spec-audit:
+    sh probes/spec-audit/run.sh
 
 # Build and run the bare-metal STM32H723 hardware-vs-Plimsoll conformance probe under Keel.
 hw-conformance:

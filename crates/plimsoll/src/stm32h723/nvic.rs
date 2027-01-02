@@ -32,7 +32,59 @@ pub struct Nvic {
     system_pending: u32,
     system_priorities: [[u8; 4]; 3],
     grouping: u8,
-    stack: Vec<Exception>,
+    stack: ActiveStack,
+}
+
+const MAX_ACTIVE_DEPTH: usize = 32;
+
+#[derive(Clone, Debug)]
+struct ActiveStack {
+    items: [Exception; MAX_ACTIVE_DEPTH],
+    len: usize,
+}
+
+impl Default for ActiveStack {
+    fn default() -> Self {
+        Self {
+            items: [Exception::PendSv; MAX_ACTIVE_DEPTH],
+            len: 0,
+        }
+    }
+}
+
+impl PartialEq for ActiveStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ActiveStack {}
+
+impl ActiveStack {
+    fn as_slice(&self) -> &[Exception] {
+        &self.items[..self.len]
+    }
+
+    fn last(&self) -> Option<&Exception> {
+        self.len.checked_sub(1).map(|i| &self.items[i])
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, item: Exception) {
+        if self.len < MAX_ACTIVE_DEPTH {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -200,7 +252,11 @@ impl Nvic {
             consider(Exception::SysTick);
         }
         for (index, bank) in self.banks.iter().enumerate() {
-            for irq in lines(index, bank.pending & bank.enable) {
+            let active = bank.pending & bank.enable;
+            if active == 0 {
+                continue;
+            }
+            for irq in lines(index, active) {
                 consider(Exception::External(irq));
             }
         }
@@ -233,6 +289,7 @@ impl Nvic {
 
     fn active_priority(&self) -> i16 {
         self.stack
+            .as_slice()
             .iter()
             .map(|&active| self.group_priority(self.priority(active)))
             .min()
@@ -356,7 +413,7 @@ impl Nvic {
 
     fn active_bits(&self, bank: usize) -> u32 {
         let mut bits = 0;
-        for &source in &self.stack {
+        for &source in self.stack.as_slice() {
             if let Exception::External(irq) = source
                 && usize::from(irq / 32) == bank
             {

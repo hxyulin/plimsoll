@@ -10,7 +10,7 @@ mod system;
 
 pub use dcache::{CacheMemory, CachePolicy, CacheStats, DataCache, policy_for};
 pub use dma_dual::{DmaController, DmaMemory};
-pub use fdcan_bank::{CanBus, CanId, FdcanBank, WireFrame};
+pub use fdcan_bank::{CanBus, CanId, FdcanBank, FdcanCluster, WireFrame};
 pub use gpio_banks::{GpioBanks, PinLevel};
 pub use serial_bank::SerialBank;
 pub use system::{
@@ -84,6 +84,12 @@ enum Device {
     System,
     Nvic,
     SysTick,
+}
+
+/// Return the RCC enable register offset and bit index governing `base`, if clock-gated.
+/// Each enable register is 0x58 bytes after its matching RCC peripheral reset register.
+pub fn peripheral_gate(base: u32) -> Option<(u32, u32)> {
+    gate(base)
 }
 
 // Each enable register is 0x58 bytes after its matching reset register.
@@ -666,17 +672,31 @@ impl<T: I2cTarget + Default> Stm32h723<T> {
         for (i, irq) in [(1, 29), (2, 50), (3, 43)] {
             levels[irq] = self.active(PWM[i].0) && self.pwm[i].interrupt_pending()
         }
-        let fixed = [
-            6, 7, 8, 9, 10, 18, 23, 25, 27, 28, 29, 31, 32, 35, 36, 40, 43, 50, 51, 77, 80, 92,
-        ];
-        for irq in fixed
-            .into_iter()
-            .chain(dma_dual::IRQS)
-            .chain(fdcan_bank::IRQS.into_iter().flatten())
-            .chain(PORTS.map(|p| p.irq))
-        {
+        for irq in [6, 7, 8, 9, 10, 18, 23, 25, 27, 28, 29] {
             self.nvic
                 .set_level(irq, levels[irq as usize])
+                .expect("wired STM32H723 IRQ");
+        }
+        for irq in [31, 32, 35, 36, 40, 43, 50, 51, 77, 80, 92] {
+            self.nvic
+                .set_level(irq, levels[irq as usize])
+                .expect("wired STM32H723 IRQ");
+        }
+        for irq in dma_dual::IRQS {
+            self.nvic
+                .set_level(irq, levels[irq as usize])
+                .expect("wired STM32H723 IRQ");
+        }
+        for pair in fdcan_bank::IRQS {
+            for irq in pair {
+                self.nvic
+                    .set_level(irq, levels[irq as usize])
+                    .expect("wired STM32H723 IRQ");
+            }
+        }
+        for p in PORTS {
+            self.nvic
+                .set_level(p.irq, levels[p.irq as usize])
                 .expect("wired STM32H723 IRQ");
         }
     }

@@ -105,7 +105,8 @@ fn decode(addr: u32) -> Result<(usize, u32), RegisterError> {
 }
 
 impl GpioBanks {
-    pub(super) fn reset(&mut self, mask: u32) {
+    /// Reset every GPIO port whose bit in `mask` (AHB4RSTR bits 0–7) is set.
+    pub fn reset(&mut self, mask: u32) {
         for i in 0..8 {
             if mask & (1 << i) != 0 {
                 self.ports[i].reset(i);

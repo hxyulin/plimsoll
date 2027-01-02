@@ -7,9 +7,7 @@ use super::{CanFrame, CanLevel, FdcanRecovery, RegisterError};
 use RegisterError::{Access, Configuration, State};
 use core::cmp::Ordering;
 use core::ops::Range;
-use std::collections::BTreeSet;
 
-const BASES: [u32; 3] = [0x4000_a000, 0x4000_a400, 0x4000_d400];
 pub(super) const IRQS: [[u16; 2]; 3] = [[19, 21], [20, 22], [159, 160]];
 const QUEUE: u32 = 1 << 30;
 const RAM: u32 = 0x4000_ac00;
@@ -138,7 +136,7 @@ pub struct WireFrame {
 impl WireFrame {
     fn validate(&self) -> Result<(), RegisterError> {
         if self.id.valid()
-            && LENGTHS.contains(&self.data.len())
+            && matches!(self.data.len(), 0..=8 | 12 | 16 | 20 | 24 | 32 | 48 | 64)
             && (self.fdf || (!self.brs && self.data.len() <= 8))
         {
             Ok(())
@@ -189,7 +187,8 @@ impl Fifo {
     }
 
     fn push(&mut self, size: u32) {
-        self.put = (self.put + 1) % size;
+        let next = self.put + 1;
+        self.put = if next >= size { 0 } else { next };
         self.fill += 1;
     }
 
@@ -208,9 +207,10 @@ impl Fifo {
 }
 
 fn element(config: u32, esc: u32, index: u32) -> Range<usize> {
-    let stride = 8 + [8, 12, 16, 20, 24, 32, 48, 64][(esc & 7) as usize];
-    let start = (config & 0xfffc) as usize + index as usize * stride;
-    start..start + stride
+    let stride = 8u16 + [8, 12, 16, 20, 24, 32, 48, 64][(esc & 7) as usize];
+    let offset = usize::from((index as u16).wrapping_mul(stride));
+    let start = (config & 0xfffc) as usize + offset;
+    start..start + usize::from(stride)
 }
 
 fn slot_mask(size: u32) -> u32 {
@@ -588,6 +588,13 @@ impl Controller {
             };
             self.regs[TXBRP] & (head | slot_mask(dedicated))
         };
+        if mask == 0 {
+            return Ok(None);
+        }
+        if mask.is_power_of_two() {
+            let index = mask.trailing_zeros();
+            return Ok(Some((index, self.frame(ram, index)?)));
+        }
         let mut best = None;
         let mut pending = mask;
         while pending != 0 {
@@ -604,12 +611,77 @@ impl Controller {
         Ok(best)
     }
 
+    fn pending_id(&self, ram: &[u8]) -> Result<Option<(u32, CanId)>, RegisterError> {
+        if !self.active() {
+            return Ok(None);
+        }
+        let dedicated = self.dedicated();
+        let mask = if self.queue() {
+            self.regs[TXBRP]
+        } else {
+            let head = if self.tx.fill == 0 {
+                0
+            } else {
+                1 << (self.tx.get + dedicated)
+            };
+            self.regs[TXBRP] & (head | slot_mask(dedicated))
+        };
+        if mask == 0 {
+            return Ok(None);
+        }
+        if mask.is_power_of_two() {
+            let index = mask.trailing_zeros();
+            return Ok(Some((index, self.frame_id(ram, index)?)));
+        }
+        let mut best: Option<(u32, CanId)> = None;
+        let mut pending = mask;
+        while pending != 0 {
+            let index = pending.trailing_zeros();
+            pending &= pending - 1;
+            let id = self.frame_id(ram, index)?;
+            if best.is_none_or(|(_, other)| id < other) {
+                best = Some((index, id));
+            }
+        }
+        Ok(best)
+    }
+
+    fn frame_id(&self, ram: &[u8], index: u32) -> Result<CanId, RegisterError> {
+        let range = element(self.regs[TXBC], self.regs[TXESC], index);
+        if range.end > ram.len() || range.len() < 8 {
+            return Err(Configuration);
+        }
+        let start = range.start;
+        let id = u32::from_le_bytes([ram[start], ram[start + 1], ram[start + 2], ram[start + 3]]);
+        let header = u32::from_le_bytes([
+            ram[start + 4],
+            ram[start + 5],
+            ram[start + 6],
+            ram[start + 7],
+        ]);
+        if id & RTR != 0 || header & (1 << 23) != 0 {
+            return Err(Configuration);
+        }
+        Ok(if id & XTD == 0 {
+            CanId::Standard(((id >> 18) & STD_ID_MASK) as u16)
+        } else {
+            CanId::Extended(id & EXT_ID_MASK)
+        })
+    }
+
     fn frame(&self, ram: &[u8], index: u32) -> Result<WireFrame, RegisterError> {
-        let bytes = ram
-            .get(element(self.regs[TXBC], self.regs[TXESC], index))
-            .ok_or(Configuration)?;
-        let id = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| Configuration)?);
-        let header = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| Configuration)?);
+        let range = element(self.regs[TXBC], self.regs[TXESC], index);
+        if range.end > ram.len() || range.len() < 8 {
+            return Err(Configuration);
+        }
+        let start = range.start;
+        let id = u32::from_le_bytes([ram[start], ram[start + 1], ram[start + 2], ram[start + 3]]);
+        let header = u32::from_le_bytes([
+            ram[start + 4],
+            ram[start + 5],
+            ram[start + 6],
+            ram[start + 7],
+        ]);
         if id & RTR != 0 || header & (1 << 23) != 0 {
             return Err(Configuration);
         }
@@ -617,8 +689,16 @@ impl Controller {
         let brs = fdf && header & BRS != 0 && self.regs[CCCR] & BRSE != 0;
         let dlc = ((header >> 16) & 15) as usize;
         let len = if fdf { LENGTHS[dlc] } else { dlc.min(8) };
-        let mut data = bytes[8..][..len.min(bytes.len() - 8)].to_vec();
-        data.resize(len, 0xcc);
+        let data = if len == 0 {
+            Vec::new()
+        } else {
+            let copied = len.min(range.len() - 8);
+            let mut data = ram[start + 8..start + 8 + copied].to_vec();
+            if fdf && len > copied {
+                data.resize(len, 0xcc);
+            }
+            data
+        };
         Ok(WireFrame {
             id: if id & XTD == 0 {
                 CanId::Standard(((id >> 18) & STD_ID_MASK) as u16)
@@ -648,7 +728,8 @@ impl Controller {
                     self.tx.put = slot;
                 }
             } else {
-                self.tx.get = (slot + 1) % size;
+                let next = slot + 1;
+                self.tx.get = if next >= size { 0 } else { next };
                 if self.tx.fill == 1 {
                     self.regs[IR] |= TFE;
                 }
@@ -701,13 +782,12 @@ impl Controller {
     fn filter(&self, ram: &[u8], id: CanId, remote: bool) -> Result<RxFilter, RegisterError> {
         let extended = matches!(id, CanId::Extended(_));
         let (config, raw, mask, stride, remote_reject, nonmatching_shift) = match id {
-            CanId::Standard(id) => (SIDFC, u32::from(id), STD_ID_MASK, 4, 2, 4),
-            CanId::Extended(id) => (XIDFC, id, self.regs[XIDAM], 8, 1, 2),
+            CanId::Standard(id) => (self.regs[SIDFC], u32::from(id), STD_ID_MASK, 4, 2, 4),
+            CanId::Extended(id) => (self.regs[XIDFC], id, self.regs[XIDAM], 8, 1, 2),
         };
         if remote && self.regs[GFC] & remote_reject != 0 {
             return Ok(RxFilter::REJECT);
         }
-        let config = self.regs[config];
         let base = (config & 0xfffc) as usize;
         for i in 0..config >> 16 {
             let start = base + stride * i as usize;
@@ -812,13 +892,18 @@ impl Controller {
         remote_dlc: Option<u8>,
     ) {
         if let Some(range) = self.rx_element(filter.storage) {
-            let bytes = &mut ram[range];
+            let start = range.start;
             let dlc = remote_dlc.map_or_else(
-                || {
-                    LENGTHS
-                        .iter()
-                        .position(|&len| len == frame.data.len())
-                        .expect("valid DLC") as u32
+                || match frame.data.len() {
+                    0..=8 => frame.data.len() as u32,
+                    12 => 9,
+                    16 => 10,
+                    20 => 11,
+                    24 => 12,
+                    32 => 13,
+                    48 => 14,
+                    64 => 15,
+                    _ => unreachable!("valid DLC"),
                 },
                 u32::from,
             );
@@ -828,10 +913,22 @@ impl Controller {
                 | u32::from(frame.brs) << 20
                 | self.regs[TSCV];
             let id = frame.id.ram_word() | (u32::from(remote_dlc.is_some()) * RTR);
-            bytes[..4].copy_from_slice(&id.to_le_bytes());
-            bytes[4..8].copy_from_slice(&header.to_le_bytes());
-            let len = frame.data.len().min(bytes.len() - 8);
-            bytes[8..8 + len].copy_from_slice(&frame.data[..len]);
+            let id_bytes = id.to_le_bytes();
+            ram[start] = id_bytes[0];
+            ram[start + 1] = id_bytes[1];
+            ram[start + 2] = id_bytes[2];
+            ram[start + 3] = id_bytes[3];
+            let hdr_bytes = header.to_le_bytes();
+            ram[start + 4] = hdr_bytes[0];
+            ram[start + 5] = hdr_bytes[1];
+            ram[start + 6] = hdr_bytes[2];
+            ram[start + 7] = hdr_bytes[3];
+            if !frame.data.is_empty() {
+                let len = frame.data.len().min(range.len() - 8);
+                for (i, &byte) in frame.data[..len].iter().enumerate() {
+                    ram[start + 8 + i] = byte;
+                }
+            }
         }
 
         let mut priority_status = 0;
@@ -869,31 +966,36 @@ impl Controller {
     }
 }
 
-/// Three independent buses with a single byte-addressed 10 KiB message RAM.
+/// Three independent buses with a single byte-addressed message RAM of `RAM_BYTES` bytes.
 /// Register addresses are absolute. Bus numbers for external events are 1 through 3.
 #[derive(Debug, Clone)]
-pub struct FdcanBank {
+pub struct FdcanCluster<const RAM_BYTES: usize> {
     controllers: [Controller; 3],
-    ram: [u8; RAM_SIZE],
+    ram: [u8; RAM_BYTES],
     ccu: [u32; 6],
 }
 
+/// Three independent buses sharing STM32H723's 10 KiB message RAM.
+pub type FdcanBank = FdcanCluster<RAM_SIZE>;
+
 const CCU_RESET: [u32; 6] = [0x1114_1218, 4, 0x0203_ffff, 0, 0, 0];
-impl Default for FdcanBank {
+impl<const RAM_BYTES: usize> Default for FdcanCluster<RAM_BYTES> {
     fn default() -> Self {
         Self {
             controllers: Default::default(),
-            ram: [0; RAM_SIZE],
+            ram: [0; RAM_BYTES],
             ccu: CCU_RESET,
         }
     }
 }
 
 fn controller(addr: u32) -> Result<(usize, usize), RegisterError> {
-    let i = BASES
-        .iter()
-        .position(|&base| addr.wrapping_sub(base) < 256)
-        .ok_or(Access)?;
+    let i = match addr {
+        0x4000_a000..=0x4000_a0ff => 0,
+        0x4000_a400..=0x4000_a4ff => 1,
+        0x4000_d400..=0x4000_d4ff => 2,
+        _ => return Err(Access),
+    };
     Ok((i, (addr as usize & 255) / 4))
 }
 
@@ -904,15 +1006,18 @@ fn bus_index(bus: u8) -> Result<usize, RegisterError> {
     Ok(usize::from(bus - 1))
 }
 
-fn doubleword(addr: u32) -> Result<Range<usize>, RegisterError> {
-    if !addr.is_multiple_of(8) || !(RAM..=RAM_END - 7).contains(&addr) {
+fn doubleword(addr: u32, ram_bytes: usize) -> Result<Range<usize>, RegisterError> {
+    if !addr.is_multiple_of(8) || ram_bytes < 8 || addr < RAM {
         return Err(Access);
     }
     let start = (addr - RAM) as usize;
+    if start > ram_bytes - 8 {
+        return Err(Access);
+    }
     Ok(start..start + 8)
 }
 
-impl FdcanBank {
+impl<const RAM_BYTES: usize> FdcanCluster<RAM_BYTES> {
     /// Read one aligned RAM, CCU or controller word. ECR and PSR consume indications.
     pub fn read32(&mut self, addr: u32) -> Result<u32, RegisterError> {
         if !addr.is_multiple_of(4) {
@@ -921,9 +1026,15 @@ impl FdcanBank {
         match addr {
             RAM..=RAM_END => {
                 let i = (addr - RAM) as usize;
-                Ok(u32::from_le_bytes(
-                    self.ram[i..i + 4].try_into().map_err(|_| Access)?,
-                ))
+                if i + 4 > RAM_BYTES {
+                    return Err(Access);
+                }
+                Ok(u32::from_le_bytes([
+                    self.ram[i],
+                    self.ram[i + 1],
+                    self.ram[i + 2],
+                    self.ram[i + 3],
+                ]))
             }
             0x4000_a800..=0x4000_a814 => Ok(self.ccu[(addr as usize & 31) / 4]),
             _ => {
@@ -942,7 +1053,14 @@ impl FdcanBank {
         match addr {
             RAM..=RAM_END => {
                 let i = (addr - RAM) as usize;
-                self.ram[i..i + 4].copy_from_slice(&value.to_le_bytes());
+                if i + 4 > RAM_BYTES {
+                    return Err(Access);
+                }
+                let b = value.to_le_bytes();
+                self.ram[i] = b[0];
+                self.ram[i + 1] = b[1];
+                self.ram[i + 2] = b[2];
+                self.ram[i + 3] = b[3];
             }
             0x4000_a804 => {
                 if value & !0x800f_ffdf != 0 {
@@ -969,7 +1087,7 @@ impl FdcanBank {
 
     /// Read one aligned little-endian doubleword from message RAM.
     pub fn read64(&self, addr: u32) -> Result<u64, RegisterError> {
-        let range = doubleword(addr)?;
+        let range = doubleword(addr, RAM_BYTES)?;
         Ok(u64::from_le_bytes(
             self.ram[range].try_into().map_err(|_| Access)?,
         ))
@@ -977,7 +1095,7 @@ impl FdcanBank {
 
     /// Write one aligned little-endian doubleword to message RAM.
     pub fn write64(&mut self, addr: u32, value: u64) -> Result<(), RegisterError> {
-        self.ram[doubleword(addr)?].copy_from_slice(&value.to_le_bytes());
+        self.ram[doubleword(addr, RAM_BYTES)?].copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
 
@@ -1142,18 +1260,297 @@ impl CanBus {
     ///
     /// Duplicate offered IDs return [`RegisterError::State`]. Invalid frames and message
     /// RAM layouts fail before a successful transmission or reception is committed.
-    pub fn arbitrate(
-        nodes: &mut [(&mut FdcanBank, u8)],
+    pub fn arbitrate<const RAM_BYTES: usize>(
+        nodes: &mut [(&mut FdcanCluster<RAM_BYTES>, u8)],
+        external_peer: Option<WireFrame>,
+    ) -> Result<Option<(Option<usize>, WireFrame)>, RegisterError> {
+        match nodes {
+            [(b0, u0), (b1, u1)] => Self::arbitrate_two((b0, *u0), (b1, *u1), external_peer),
+            [(b0, u0), (b1, u1), (b2, u2)] => {
+                Self::arbitrate_three((b0, *u0), (b1, *u1), (b2, *u2), external_peer)
+            }
+            _ => Self::arbitrate_heap(nodes, external_peer),
+        }
+    }
+
+    /// Resolve one arbitration opportunity across two controllers without a slice of references.
+    pub fn arbitrate_two<const RAM_BYTES: usize>(
+        node0: (&mut FdcanCluster<RAM_BYTES>, u8),
+        node1: (&mut FdcanCluster<RAM_BYTES>, u8),
+        external_peer: Option<WireFrame>,
+    ) -> Result<Option<(Option<usize>, WireFrame)>, RegisterError> {
+        let (b0, u0) = node0;
+        let (b1, u1) = node1;
+        let peer_present = external_peer.is_some();
+        let peer_id = if let Some(peer) = &external_peer {
+            peer.validate()?;
+            Some(peer.id)
+        } else {
+            None
+        };
+        let i0 = bus_index(u0)?;
+        let a0 = b0.controllers[i0].active();
+        let p0 = if a0 {
+            b0.controllers[i0].pending_id(&b0.ram)?
+        } else {
+            None
+        };
+        let i1 = bus_index(u1)?;
+        let a1 = b1.controllers[i1].active();
+        let p1 = if a1 {
+            b1.controllers[i1].pending_id(&b1.ram)?
+        } else {
+            None
+        };
+
+        let id0 = p0.map(|(_, id)| id);
+        let id1 = p1.map(|(_, id)| id);
+        if (peer_id.is_some() && (peer_id == id0 || peer_id == id1))
+            || (id0.is_some() && id0 == id1)
+        {
+            return Err(State);
+        }
+
+        let mut best_id = peer_id;
+        let mut sender: Option<(usize, u32)> = None;
+        if let Some((slot, id)) = p0
+            && best_id.is_none_or(|other| id < other)
+        {
+            best_id = Some(id);
+            sender = Some((0, slot));
+        }
+        if let Some((slot, id)) = p1
+            && best_id.is_none_or(|other| id < other)
+        {
+            best_id = Some(id);
+            sender = Some((1, slot));
+        }
+
+        let Some(win_id) = best_id else {
+            return Ok(None);
+        };
+        let listeners = usize::from(a0) + usize::from(a1);
+        if let Some((node, _)) = sender
+            && !peer_present
+            && listeners == 1
+        {
+            if node == 0 {
+                b0.controllers[i0].tx_error(true)?;
+            } else {
+                b1.controllers[i1].tx_error(true)?;
+            }
+            return Ok(None);
+        }
+
+        let sender_node = sender.map(|(node, _)| node);
+        let rx0 = if a0 && sender_node != Some(0) {
+            Some(b0.controllers[i0].prepare_rx(&b0.ram, win_id, false)?)
+        } else {
+            None
+        };
+        let rx1 = if a1 && sender_node != Some(1) {
+            Some(b1.controllers[i1].prepare_rx(&b1.ram, win_id, false)?)
+        } else {
+            None
+        };
+
+        let frame = match sender {
+            Some((0, slot)) => {
+                let frame = b0.controllers[i0].frame(&b0.ram, slot)?;
+                b0.controllers[i0].complete_tx(slot, &frame);
+                if let Some(filter) = rx1 {
+                    b1.controllers[i1].receive(&mut b1.ram, &frame, filter, None);
+                }
+                frame
+            }
+            Some((1, slot)) => {
+                let frame = b1.controllers[i1].frame(&b1.ram, slot)?;
+                b1.controllers[i1].complete_tx(slot, &frame);
+                if let Some(filter) = rx0 {
+                    b0.controllers[i0].receive(&mut b0.ram, &frame, filter, None);
+                }
+                frame
+            }
+            _ => {
+                let frame = external_peer.ok_or(State)?;
+                if let Some(filter) = rx0 {
+                    b0.controllers[i0].receive(&mut b0.ram, &frame, filter, None);
+                }
+                if let Some(filter) = rx1 {
+                    b1.controllers[i1].receive(&mut b1.ram, &frame, filter, None);
+                }
+                frame
+            }
+        };
+        Ok(Some((sender_node, frame)))
+    }
+
+    /// Resolve one arbitration opportunity across three controllers without a slice of references.
+    pub fn arbitrate_three<const RAM_BYTES: usize>(
+        node0: (&mut FdcanCluster<RAM_BYTES>, u8),
+        node1: (&mut FdcanCluster<RAM_BYTES>, u8),
+        node2: (&mut FdcanCluster<RAM_BYTES>, u8),
+        external_peer: Option<WireFrame>,
+    ) -> Result<Option<(Option<usize>, WireFrame)>, RegisterError> {
+        let (b0, u0) = node0;
+        let (b1, u1) = node1;
+        let (b2, u2) = node2;
+        let peer_present = external_peer.is_some();
+        let peer_id = if let Some(peer) = &external_peer {
+            peer.validate()?;
+            Some(peer.id)
+        } else {
+            None
+        };
+        let i0 = bus_index(u0)?;
+        let a0 = b0.controllers[i0].active();
+        let p0 = if a0 {
+            b0.controllers[i0].pending_id(&b0.ram)?
+        } else {
+            None
+        };
+        let i1 = bus_index(u1)?;
+        let a1 = b1.controllers[i1].active();
+        let p1 = if a1 {
+            b1.controllers[i1].pending_id(&b1.ram)?
+        } else {
+            None
+        };
+        let i2 = bus_index(u2)?;
+        let a2 = b2.controllers[i2].active();
+        let p2 = if a2 {
+            b2.controllers[i2].pending_id(&b2.ram)?
+        } else {
+            None
+        };
+
+        let id0 = p0.map(|(_, id)| id);
+        let id1 = p1.map(|(_, id)| id);
+        let id2 = p2.map(|(_, id)| id);
+        if (peer_id.is_some() && (peer_id == id0 || peer_id == id1 || peer_id == id2))
+            || (id0.is_some() && (id0 == id1 || id0 == id2))
+            || (id1.is_some() && id1 == id2)
+        {
+            return Err(State);
+        }
+
+        let mut best_id = peer_id;
+        let mut sender: Option<(usize, u32)> = None;
+        if let Some((slot, id)) = p0
+            && best_id.is_none_or(|other| id < other)
+        {
+            best_id = Some(id);
+            sender = Some((0, slot));
+        }
+        if let Some((slot, id)) = p1
+            && best_id.is_none_or(|other| id < other)
+        {
+            best_id = Some(id);
+            sender = Some((1, slot));
+        }
+        if let Some((slot, id)) = p2
+            && best_id.is_none_or(|other| id < other)
+        {
+            best_id = Some(id);
+            sender = Some((2, slot));
+        }
+
+        let Some(win_id) = best_id else {
+            return Ok(None);
+        };
+        let listeners = usize::from(a0) + usize::from(a1) + usize::from(a2);
+        if let Some((node, _)) = sender
+            && !peer_present
+            && listeners == 1
+        {
+            match node {
+                0 => b0.controllers[i0].tx_error(true)?,
+                1 => b1.controllers[i1].tx_error(true)?,
+                _ => b2.controllers[i2].tx_error(true)?,
+            }
+            return Ok(None);
+        }
+
+        let sender_node = sender.map(|(node, _)| node);
+        let rx0 = if a0 && sender_node != Some(0) {
+            Some(b0.controllers[i0].prepare_rx(&b0.ram, win_id, false)?)
+        } else {
+            None
+        };
+        let rx1 = if a1 && sender_node != Some(1) {
+            Some(b1.controllers[i1].prepare_rx(&b1.ram, win_id, false)?)
+        } else {
+            None
+        };
+        let rx2 = if a2 && sender_node != Some(2) {
+            Some(b2.controllers[i2].prepare_rx(&b2.ram, win_id, false)?)
+        } else {
+            None
+        };
+
+        let frame = match sender {
+            Some((0, slot)) => {
+                let frame = b0.controllers[i0].frame(&b0.ram, slot)?;
+                b0.controllers[i0].complete_tx(slot, &frame);
+                if let Some(filter) = rx1 {
+                    b1.controllers[i1].receive(&mut b1.ram, &frame, filter, None);
+                }
+                if let Some(filter) = rx2 {
+                    b2.controllers[i2].receive(&mut b2.ram, &frame, filter, None);
+                }
+                frame
+            }
+            Some((1, slot)) => {
+                let frame = b1.controllers[i1].frame(&b1.ram, slot)?;
+                b1.controllers[i1].complete_tx(slot, &frame);
+                if let Some(filter) = rx0 {
+                    b0.controllers[i0].receive(&mut b0.ram, &frame, filter, None);
+                }
+                if let Some(filter) = rx2 {
+                    b2.controllers[i2].receive(&mut b2.ram, &frame, filter, None);
+                }
+                frame
+            }
+            Some((2, slot)) => {
+                let frame = b2.controllers[i2].frame(&b2.ram, slot)?;
+                b2.controllers[i2].complete_tx(slot, &frame);
+                if let Some(filter) = rx0 {
+                    b0.controllers[i0].receive(&mut b0.ram, &frame, filter, None);
+                }
+                if let Some(filter) = rx1 {
+                    b1.controllers[i1].receive(&mut b1.ram, &frame, filter, None);
+                }
+                frame
+            }
+            _ => {
+                let frame = external_peer.ok_or(State)?;
+                if let Some(filter) = rx0 {
+                    b0.controllers[i0].receive(&mut b0.ram, &frame, filter, None);
+                }
+                if let Some(filter) = rx1 {
+                    b1.controllers[i1].receive(&mut b1.ram, &frame, filter, None);
+                }
+                if let Some(filter) = rx2 {
+                    b2.controllers[i2].receive(&mut b2.ram, &frame, filter, None);
+                }
+                frame
+            }
+        };
+        Ok(Some((sender_node, frame)))
+    }
+
+    fn arbitrate_heap<const RAM_BYTES: usize>(
+        nodes: &mut [(&mut FdcanCluster<RAM_BYTES>, u8)],
         external_peer: Option<WireFrame>,
     ) -> Result<Option<(Option<usize>, WireFrame)>, RegisterError> {
         let peer_present = external_peer.is_some();
-        let mut ids = BTreeSet::new();
+        let mut ids: Vec<CanId> = Vec::with_capacity(nodes.len() + usize::from(peer_present));
         if let Some(peer) = &external_peer {
             peer.validate()?;
-            ids.insert(peer.id);
+            ids.push(peer.id);
         }
         let mut winner = external_peer.map(|frame| (None, frame));
-        let mut listeners = Vec::new();
+        let mut listeners = Vec::with_capacity(nodes.len());
         for (node, (bank, bus)) in nodes.iter().enumerate() {
             let index = bus_index(*bus)?;
             let controller = &bank.controllers[index];
@@ -1162,9 +1559,10 @@ impl CanBus {
             }
             listeners.push((node, index));
             if let Some((slot, frame)) = controller.pending(&bank.ram)? {
-                if !ids.insert(frame.id) {
+                if ids.contains(&frame.id) {
                     return Err(State);
                 }
+                ids.push(frame.id);
                 if winner.as_ref().is_none_or(|(_, other)| frame.id < other.id) {
                     winner = Some((Some((node, index, slot)), frame));
                 }
